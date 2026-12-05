@@ -316,18 +316,18 @@ html-FileNest/
 
 ## Changelog
 
-**v2.5.0.0 (Latest)**
+**v2.6.0.0 (Latest)**
+
+  **New features**
+  - **Auto update**: the service silently checks GitHub Releases (30s after startup, then every 4 hours) and shows a banner when a newer version is available. After explicit user confirmation the update is downloaded, verified (SHA-256 when published by the release, plus size/PE/version metadata), and installed in place via the new build's own installer; if the post-restart health check fails it rolls back to the previous version automatically. User config, certificates and the index database are preserved across updates. Updates never install themselves silently and are only available to host-local clients.
+
+  **v2.5.0.0**
 
   **New features**
   - **Share for files (single-machine)**: right-click one or more files → "Share" copies them to the clipboard as a file drop and shows a centered hint that the files are ready — press Ctrl+V in the chat window to share. Folders are never shareable and a mixed file/folder selection shows no entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers).
 
   **Improvements**
   - **Operation feedback moved to a centered overlay toast** (previously small status-bar text): every operation result now appears as a large centered overlay on the main view with fade-in/out, green/red ring by result; the status bar now shows item counts only.
-
-  **v2.4.2.0**
-
-  **New features**
-  - **Auto update**: the service silently checks GitHub Releases (30s after startup, then every 4 hours) and shows a banner when a newer version is available. After explicit user confirmation the update is downloaded, verified (SHA-256 when published by the release, plus size/PE/version metadata), and installed in place via the new build's own installer; if the post-restart health check fails it rolls back to the previous version automatically. User config, certificates and the index database are preserved across updates. Updates never install themselves silently and are only available to host-local clients.
 
   **v2.4.1.0**
 
