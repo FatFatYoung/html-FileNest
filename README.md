@@ -315,7 +315,12 @@ html-FileNest/
 
 ## Changelog
 
-**v2.4.1.0 (Latest)**
+**v2.5.0.0 (Latest)**
+
+  **New features**
+  - **Share menu for files (single-machine)**: right-click one or more files → "Share" submenu listing locally running shareable apps (WeChat, QQ/TIM, DingTalk, Feishu, WeCom, Telegram, WhatsApp, Outlook mail) plus "Copy to clipboard". Telegram hands files over via `-sendpath` (stages its own picker); Outlook opens a new message with attachments; apps with a shell "send to" verb open their own contact picker; WeChat and any multi-file send without a multi-capable channel fall back to a clipboard file-drop with window activation (paste once to send all). Folders are never shareable; a mixed file/folder selection shows no share entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers).
+
+  **v2.4.1.0**
 
   **Fixes**
   - **System-open actions disabled for non-host clients under LAN mode**: "Open with system app" and "Reveal in Explorer" (preview button, context menu, double-click, shortcut targets) are now hidden and disabled when the page is accessed from another machine, since these actions only have an effect on the host.
