@@ -324,6 +324,11 @@ html-FileNest/
   **Improvements**
   - **Operation feedback moved to a centered overlay toast** (previously small status-bar text): every operation result now appears as a large centered overlay on the main view with fade-in/out, green/red ring by result; the status bar now shows item counts only.
 
+  **v2.4.2.0**
+
+  **New features**
+  - **Auto update**: the service silently checks GitHub Releases (30s after startup, then every 4 hours) and shows a banner when a newer version is available. After explicit user confirmation the update is downloaded, verified (SHA-256 when published by the release, plus size/PE/version metadata), and installed in place via the new build's own installer; if the post-restart health check fails it rolls back to the previous version automatically. User config, certificates and the index database are preserved across updates. Updates never install themselves silently and are only available to host-local clients.
+
   **v2.4.1.0**
 
   **Fixes**

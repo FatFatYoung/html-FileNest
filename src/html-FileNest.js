@@ -31,8 +31,15 @@ process.on('uncaughtException', (err) => {
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
 
 const APP_NAME    = 'html-FileNest';
-const SERVICE_VER = '2.5.0.0';
+const SERVICE_VER = '2.4.2.0';
 const HOST        = '127.0.0.1';  // 仅用于自家端口探活（portOpen）；实际监听绑定见 runServer() 的 bindHost，随 lan_mode 切换
+// 提权重启护栏（2026-12-06）：Start-Process -Verb RunAs 不继承环境变量，FIN_INSTALL_DIR
+// 会在 UAC 提权后丢失导致回落默认安装目录（沙箱/换手续链事故根因之一）。elevateSelf 用
+// --fin-install-dir 透传，此处必须先于 INSTALL_DIR 计算还原。
+{
+  const _fi = process.argv.indexOf('--fin-install-dir');
+  if (_fi >= 0 && process.argv[_fi + 1]) process.env.FIN_INSTALL_DIR = process.argv[_fi + 1];
+}
 const INSTALL_DIR = process.env.FIN_INSTALL_DIR || 'C:\\html-FileNest';
 // 打包 exe 自身所在目录（便携运行时可能与 INSTALL_DIR 不同）；从源码运行时为 null
 const SELF_DIR = /html-FileNest\.exe$/i.test(process.execPath) ? path.dirname(process.execPath) : null;
@@ -283,11 +290,16 @@ async function doAuto() {
   const cfg = loadConfig();
   // 安装/升级=全新替换：先强卸载旧版再安装（2026-11-18 自特例版引入）。
   // 原"已在运行"拦截会在服务运行时直接 return，升级永远轮不到（特例版 2026-11-16 教训）
-  if (!isAdmin()) { elevateSelf([]); return; }
+  if (!isAdmin()) {
+    // 提权重启透传沙箱锚点（--fin-install-dir 在文件头还原），防 UAC 后回落默认目录
+    elevateSelf(process.env.FIN_INSTALL_DIR ? ['--fin-install-dir', process.env.FIN_INSTALL_DIR] : []);
+    return;
+  }
   // 只卸载 html-FileNest 程序文件，用户配置/证书/索引库一律保留（见 uninstallProduct 的 keep 白名单）
   await uninstallProduct('html-FileNest', INSTALL_DIR);
   await install();
-  showMsg(APP_NAME + ' 部署成功',
+  // FIN_SILENT=1（自动更新换手续传入）：跳过"部署成功"弹框，零手动
+  if (!process.env.FIN_SILENT) showMsg(APP_NAME + ' 部署成功',
     '· 文件管理器：http://' + (cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1') + ':' + cfg.ports.http + '/\n' +
     '· HTTPS：https://' + (cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1') + ':' + cfg.ports.https + '/\n' +
     '· 配置：' + CONFIG_PATH + '\n\n' +
@@ -637,6 +649,8 @@ function runServer() {
   // 临时文件兜底清扫（#11/#12）：启动后延时首扫，此后每 6h
   setTimeout(() => { try { sweepStaleTemp(); } catch (_) {} }, 7000);
   setInterval(() => { try { sweepStaleTemp(); } catch (_) {} }, 6 * 3600000).unref();
+  // 自更新静默检查：启动 30s 后 + 每 4h（失败静默降级）
+  startUpdateCheckLoop();
 }
 
 function handleRequest(req, res) {
@@ -800,6 +814,7 @@ async function handleApi(req, res, p, q, cfg) {
       if (p === '/api/shortcut-info') return await shortcutInfoOp(res, q, cfg);
       if (p === '/api/archive-list') return await archiveList(res, q, cfg);
       if (p === '/api/archive-extract') return await archiveExtract(req, res, q, cfg);
+      if (p === '/api/update-check') return updateCheckOp(req, res);
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
 
@@ -828,6 +843,9 @@ async function handleApi(req, res, p, q, cfg) {
       if (p === '/api/write')  return await writeFileOp(res, data, cfg);
       if (p === '/api/open')   return await openOp(res, data, cfg);
       if (p === '/api/share-copy') return await shareCopyOp(req, res, data, cfg);
+      if (p === '/api/update-download') return await updateDownloadOp(req, res);
+      if (p === '/api/update-install')  return updateInstallOp(req, res);
+      if (p === '/api/update-skip')     return updateSkipOp(req, res, data);
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
 
@@ -5496,6 +5514,375 @@ async function shareCopyOp(req, res, data, cfg) {
 }
 
 
+// ============ 自更新（v2.4.2.0 起，2026-12-06 拍板：不买签名、GitHub 直连、本版号 2.4.2.0 实测升到已发布 v2.5.0.0） ============
+// 机制：服务端启动 30s 后静默查 GitHub Releases（此后每 4h；失败静默降级，不影响主功能），
+// 发现新版→界面横幅提示；先下载+校验就绪，安装须用户在界面点"下载并安装"（绝不自动安装）。
+// 安装=换手续：复制自身为 htmlfn-updater.exe 当执行人（改名避开 uninstallProduct 按名清场），
+// 由它启动新版 exe 裸跑 doAuto 全新替换（keep 白名单保 config/证书/索引/回收站），随后
+// /ping 健康检查 + exe 版本元数据双验证，失败回滚 prev 备份并拉回旧服务。
+// 红线：不碰用户数据；更新失败不影响主功能；非本机客户端一律 403；进程只按 PID 精确定点杀。
+const UPDATE_REPO = 'FatFatYoung/html-FileNest';
+const UPDATE_ASSET_RE = /^html-FileNest-(\d+\.\d+\.\d+\.\d+)-x64\.exe$/i;
+
+function updateStagingRoot() { return path.join(os.tmpdir(), 'htmlfn_update'); }
+function updateStatePath() { return path.join(INSTALL_DIR, 'update_state.json'); }
+function loadUpdateMeta() {
+  try { return JSON.parse(fs.readFileSync(updateStatePath(), 'utf8')) || {}; } catch (e) { return {}; }
+}
+function saveUpdateMeta(obj) {
+  try { fs.writeFileSync(updateStatePath(), JSON.stringify(obj, null, 2), 'utf8'); } catch (e) {}
+}
+// 四段点分版本比较；tag 可带 v 前缀
+function compareVer(a, b) {
+  const pa = String(a).replace(/^[vV]/, '').split('.'), pb = String(b).replace(/^[vV]/, '').split('.');
+  for (let i = 0; i < 4; i++) {
+    const x = parseInt(pa[i] || '0', 10) || 0, y = parseInt(pb[i] || '0', 10) || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+let _upd = {
+  state: 'idle',          // idle | available | downloading | ready | installing | failed
+  latest: '', notes: '', assetName: '', assetSize: 0, assetUrl: '',
+  sha256: '', sha256Url: '', dlPath: '', dlBytes: 0, dlSha256: '',
+  error: '', checkedAt: 0
+};
+function updSnapshot() {
+  const meta = loadUpdateMeta();
+  return Object.assign({}, _upd, {
+    current: SERVICE_VER,
+    skipped: (meta.skipped || []).map(String),
+    lastResult: meta.result || '', lastTo: meta.to || '', lastError: meta.error || ''
+  });
+}
+async function checkForUpdate(manual) {
+  if (_upd.state === 'downloading' || _upd.state === 'installing' || _upd.state === 'ready') return;
+  const ac = new AbortController();
+  const to = setTimeout(() => ac.abort(), 10000);
+  try {
+    _upd.checkedAt = Date.now();
+    const r = await fetch('https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest', {
+      signal: ac.signal,
+      headers: { 'User-Agent': 'html-FileNest', Accept: 'application/vnd.github+json' }
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const ver = String(j.tag_name || '').replace(/^[vV]/, '');
+    if (!/^\d+\.\d+\.\d+\.\d+$/.test(ver)) throw new Error('bad tag ' + j.tag_name);
+    let asset = null, fallback = null;
+    _upd.sha256Url = '';
+    for (const a of (j.assets || [])) {
+      const m = String(a.name || '').match(UPDATE_ASSET_RE);
+      if (m && m[1] === ver && !asset) asset = a;
+      if (!fallback && /\.exe$/i.test(a.name || '')) fallback = a;
+      if (/\.sha256$/i.test(a.name || '')) _upd.sha256Url = a.browser_download_url;
+    }
+    asset = asset || fallback;
+    _upd.latest = ver;
+    _upd.notes = String(j.body || '').slice(0, 2000);
+    const bm = String(j.body || '').match(/sha256[:=]\s*([a-f0-9]{64})/i);
+    _upd.sha256 = bm ? bm[1].toLowerCase() : '';
+    const skipped = (loadUpdateMeta().skipped || []).map(String);
+    if (compareVer(ver, SERVICE_VER) > 0 && skipped.indexOf(ver) < 0 && asset) {
+      _upd.state = 'available';
+      _upd.assetName = asset.name; _upd.assetSize = asset.size || 0;
+      _upd.assetUrl = asset.browser_download_url;
+      _upd.error = '';
+      log('update: ' + SERVICE_VER + ' -> ' + ver + ' available');
+    } else {
+      _upd.state = 'idle';
+    }
+  } catch (e) {
+    // 静默降级：网络不通 / GitHub 限流不影响主功能；手动检查才透出错误
+    _upd.error = manual ? String((e && e.message) || e) : '';
+    if (_upd.state !== 'available') _upd.state = 'idle';
+  } finally {
+    clearTimeout(to);
+  }
+}
+function sweepStaleUpdateDirs() {
+  try {
+    const root = updateStagingRoot();
+    if (!fs.existsSync(root)) return;
+    for (const d of fs.readdirSync(root)) {
+      const full = path.join(root, d);
+      try {
+        if (Date.now() - fs.statSync(full).mtimeMs > 3600000) fs.rmSync(full, { recursive: true, force: true });
+      } catch (e) {}
+    }
+  } catch (e) {}
+}
+function startUpdateCheckLoop() {
+  setTimeout(() => {
+    try { sweepStaleUpdateDirs(); } catch (e) {}
+    checkForUpdate(false).catch(() => {});
+  }, 30000);
+  setInterval(() => { checkForUpdate(false).catch(() => {}); }, 4 * 3600000).unref();
+}
+function updFail(msg) {
+  _upd.state = 'failed';
+  _upd.error = String(msg || '');
+  log('update: ' + _upd.error);
+}
+async function verifyStaged(file) {
+  const st = fs.statSync(file);
+  if (_upd.assetSize && st.size !== _upd.assetSize) throw new Error('size mismatch: ' + st.size + ' != ' + _upd.assetSize);
+  const head = Buffer.alloc(2);
+  const fd = fs.openSync(file, 'r');
+  fs.readSync(fd, head, 0, 2, 0);
+  fs.closeSync(fd);
+  if (head[0] !== 0x4d || head[1] !== 0x5a) throw new Error('not a PE file');
+  // exe 版本元数据双验证
+  try {
+    const r = runPS("(Get-Item -LiteralPath '" + String(file).replace(/'/g, "''") + "').VersionInfo.FileVersion");
+    const fv = String(r.stdout || '').trim().split(/\s/)[0];
+    if (fv && compareVer(fv, _upd.latest) !== 0) throw new Error('file version ' + fv + ' != ' + _upd.latest);
+  } catch (e) {
+    if (/file version/.test(String((e && e.message) || e))) throw e;
+  }
+  // SHA-256：正文/资产给到就严格校验；没给则 HTTPS+体积+PE+版本元数据兜底
+  let want = _upd.sha256 || '';
+  if (!want && _upd.sha256Url) {
+    try {
+      const rr = await fetch(_upd.sha256Url, { headers: { 'User-Agent': 'html-FileNest' } });
+      const m = String(await rr.text()).match(/([a-f0-9]{64})/i);
+      if (m) want = m[1].toLowerCase();
+    } catch (e) {}
+  }
+  if (want) {
+    if (want !== _upd.dlSha256) throw new Error('sha256 mismatch');
+  } else {
+    log('update: no published sha256, fallback verified (HTTPS + size + PE + FileVersion)');
+  }
+}
+async function updateDownload() {
+  if (_upd.state === 'ready') return updSnapshot();
+  if (_upd.state === 'downloading') return updSnapshot();
+  // failed 后允许重试（asset 信息还在就重下）
+  if (_upd.state !== 'available' && !(_upd.state === 'failed' && _upd.assetUrl)) throw new Error('no update available');
+  _upd.state = 'downloading';
+  _upd.dlBytes = 0;
+  _upd.error = '';
+  const dir = path.join(updateStagingRoot(), 'dl_' + Date.now());
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, _upd.assetName);
+  try {
+    const ac = new AbortController();
+    const to = setTimeout(() => ac.abort(), 15 * 60 * 1000);
+    const r = await fetch(_upd.assetUrl, { signal: ac.signal, headers: { 'User-Agent': 'html-FileNest' } });
+    if (!r.ok) throw new Error('download HTTP ' + r.status);
+    const fd = fs.openSync(file, 'w');
+    const hash = crypto.createHash('sha256');
+    const reader = r.body.getReader();
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const buf = Buffer.from(chunk.value);
+      fs.writeSync(fd, buf);
+      hash.update(buf);
+      _upd.dlBytes += buf.length;
+    }
+    fs.closeSync(fd);
+    clearTimeout(to);
+    _upd.dlPath = file;
+    _upd.dlSha256 = hash.digest('hex');
+    await verifyStaged(file);
+    _upd.state = 'ready';
+    log('update: staged & verified ' + file);
+  } catch (e) {
+    updFail(e && e.message || e);
+    try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (e2) {}
+    throw e;
+  }
+  return updSnapshot();
+}
+function updateInstall() {
+  if (_upd.state !== 'ready') throw new Error('update not ready');
+  const dir = path.join(updateStagingRoot(), 'run_' + Date.now());
+  fs.mkdirSync(dir, { recursive: true });
+  const cfg = loadConfig();
+  const spec = {
+    staged: _upd.dlPath,
+    target: EXE_PATH,
+    ui: path.join(INSTALL_DIR, 'index.html'),
+    vbs: VBS_PATH,
+    pid: process.pid,
+    health: 'http://127.0.0.1:' + cfg.ports.http + '/ping',
+    ver: _upd.latest,
+    dir: dir,
+    // installDir 显式进 spec：换手续进程链的环境变量一断（如计划任务环境），
+    // 新 exe 的 doAuto 会回落默认 C:\html-FileNest 装错目录（2026-12-06 沙箱 E2E 事故教训）。
+    // sandbox 标记同进 spec：FIN_INSTALL_DIR 只在沙箱时传，真实部署传了会让新 exe
+    // 误判 SANDBOX（任务名/证书后缀全跑偏）。
+    installDir: INSTALL_DIR,
+    sandbox: SANDBOX
+  };
+  // 执行人=自身副本改名 htmlfn-updater.exe：新 exe 的 uninstallProduct 按名清场
+  // （html-FileNest.exe）摸不到它，换手续得以跑完
+  const applier = path.join(dir, 'htmlfn-updater.exe');
+  fs.copyFileSync(process.execPath, applier);
+  const applierEnv = Object.assign({}, process.env, { FIN_SILENT: '1' });
+  if (spec.sandbox) applierEnv.FIN_INSTALL_DIR = spec.installDir;
+  spawn(applier, ['--apply-update', JSON.stringify(spec)],
+    { detached: true, stdio: 'ignore', windowsHide: true, env: applierEnv }).unref();
+  _upd.state = 'installing';
+  saveUpdateMeta(Object.assign(loadUpdateMeta(), { result: 'installing', to: spec.ver, at: Date.now() }));
+  log('update: install handed to applier, service exiting');
+  setTimeout(() => { try { process.exit(0); } catch (e) {} }, 1500);
+  return updSnapshot();
+}
+
+// ---------- 换手续执行人（--apply-update，跑在 htmlfn-updater.exe 进程里） ----------
+function killDoAutoDialog(pid) {
+  // 定点杀：只收 doAuto 进程和它的"部署成功"弹框 PowerShell 子进程。
+  // 绝不递归杀整棵进程树——wscript Run",False" 先退出时服务会脱离父子链幸存，
+  // 递归树杀会把刚起来的新服务连坐（2026-12-06 竞态教训）。
+  const ps = `
+$ErrorActionPreference='SilentlyContinue'
+Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq ${Number(pid) | 0} -and $_.Name -eq 'powershell.exe' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Stop-Process -Id ${Number(pid) | 0} -Force -ErrorAction SilentlyContinue
+`;
+  try { runPS(ps); } catch (e) {}
+}
+function killByExePath(exe) {
+  // 失败路径清场：只杀从 spec.target 路径启动的进程（半活新服务），不按名扫
+  const ps = `
+$ErrorActionPreference='SilentlyContinue'
+Get-CimInstance Win32_Process -Filter "Name='html-FileNest.exe'" | Where-Object { $_.ExecutablePath -ieq '${String(exe).replace(/'/g, "''")}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+`;
+  try { runPS(ps); } catch (e) {}
+}
+function pingPort(port, timeoutMs) {
+  return new Promise(resolve => {
+    const s = net.connect({ host: '127.0.0.1', port });
+    let done = false;
+    const fin = ok => { if (!done) { done = true; s.destroy(); resolve(ok); } };
+    s.once('connect', () => fin(true));
+    s.once('error', () => fin(false));
+    s.setTimeout(timeoutMs || 800, () => fin(false));
+  });
+}
+function fileVersionOf(f) {
+  try {
+    const r = runPS("(Get-Item -LiteralPath '" + String(f).replace(/'/g, "''") + "').VersionInfo.FileVersion");
+    return String(r.stdout || '').trim().split(/\s/)[0] || '';
+  } catch (e) { return ''; }
+}
+async function applyUpdateMain(spec) {
+  log('apply: begin ver=' + spec.ver + ' pid=' + spec.pid);
+  const port = parseInt(String(spec.health).replace(/^.*:(\d+)\/.*$/, '$1'), 10) || 0;
+  // 1) 等旧服务自退（updateInstall 1.5s 自 exit）；超时也继续（下面按命令行定点停）
+  for (let i = 0; i < 40; i++) {
+    let alive = true;
+    try { process.kill(spec.pid, 0); } catch (e) { alive = false; }
+    if (!alive) break;
+    await sleep(500);
+  }
+  // 2) 精确停旧服务（只杀从 spec.target 启动的进程；绝不按命令行宽匹配——
+  //    2026-12-06 第二轮 E2E 实证宽匹配把同机另一安装的真实服务一起杀了）
+  killByExePath(spec.target);
+  await sleep(800);
+  // 3) 回滚锚点（放 %TEMP% 暂存区：INSTALL_DIR 会被新装的 uninstallProduct 清场）
+  const bakDir = path.join(spec.dir, 'bak');
+  fs.mkdirSync(bakDir, { recursive: true });
+  const prevExe = path.join(bakDir, 'prev.exe'), prevUi = path.join(bakDir, 'prev_ui.html');
+  let haveExe = false, haveUi = false;
+  try { if (fs.existsSync(spec.target)) { fs.copyFileSync(spec.target, prevExe); haveExe = true; } } catch (e) {}
+  try { if (fs.existsSync(spec.ui)) { fs.copyFileSync(spec.ui, prevUi); haveUi = true; } } catch (e) {}
+  // 4) 换手续：新版 exe 裸跑 doAuto 全新替换（keep 白名单保用户数据/证书/索引）。
+  //    FIN_SILENT=1 供未来版本跳过"部署成功"弹框；旧版（如 v2.5.0.0）不认它会弹一次框，
+  //    健康检查通过后由 killTree 收掉，全程零手动。
+  //    env/cwd 钉死：FIN_INSTALL_DIR 显式取自 spec（不信环境链），cwd 设 spec.dir
+  //    （干净目录）防 findUIDirCandidates 抓错 index.html（2026-12-06 双事故教训）。
+  const childEnv = Object.assign({}, process.env, { FIN_SILENT: '1' });
+  if (spec.sandbox) childEnv.FIN_INSTALL_DIR = spec.installDir;
+  else if ('FIN_INSTALL_DIR' in childEnv) delete childEnv.FIN_INSTALL_DIR;
+  const child = spawn(spec.staged, [], {
+    detached: true, stdio: 'ignore', windowsHide: true, cwd: spec.dir,
+    env: childEnv
+  });
+  // 5) 健康检查 + exe 版本元数据双验证
+  let ok = false, why = '';
+  for (let i = 0; i < 120; i++) {
+    await sleep(1500);
+    if (port && await pingPort(port, 800)) {
+      const fv = fileVersionOf(spec.target);
+      if (fv && compareVer(fv, spec.ver) !== 0) { why = 'exe version ' + fv + ' != ' + spec.ver; break; }
+      ok = true;
+      break;
+    }
+  }
+  if (!ok && !why) why = 'health check timeout (' + spec.health + ')';
+  const metaPath = path.join(path.dirname(spec.target), 'update_state.json');
+  const writeMeta = obj => {
+    try {
+      let cur = {};
+      try { cur = JSON.parse(fs.readFileSync(metaPath, 'utf8')) || {}; } catch (e) {}
+      fs.writeFileSync(metaPath, JSON.stringify(Object.assign(cur, obj, { at: Date.now() }), null, 2), 'utf8');
+    } catch (e) {}
+  };
+  if (ok) {
+    log('apply: OK ' + spec.ver);
+    killDoAutoDialog(child.pid);   // 收掉旧版 doAuto 的"部署成功"弹框（新版 FIN_SILENT 自退时无影响）
+    writeMeta({ result: 'ok', to: spec.ver, error: '' });
+  } else {
+    // 6) 失败回滚：旧 exe + 旧 UI 还原，拉回旧服务
+    log('apply: FAILED ' + why + ' -> rollback');
+    killDoAutoDialog(child.pid);
+    killByExePath(spec.target);
+    try {
+      if (haveExe) fs.copyFileSync(prevExe, spec.target);
+      if (haveUi) fs.copyFileSync(prevUi, spec.ui);
+      if (fs.existsSync(spec.vbs)) {
+        spawn('wscript.exe', [spec.vbs], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      }
+    } catch (e) { why += ' / rollback err: ' + ((e && e.message) || e); }
+    writeMeta({ result: 'failed', to: spec.ver, error: why });
+    await sleep(4000);
+  }
+  // 7) 暂存区自清（自身 exe 占用删除失败时留给下次 sweepStaleUpdateDirs 兜底）
+  try {
+    spawn('cmd.exe', ['/c', 'ping -n 6 127.0.0.1 >nul & rd /s /q "' + spec.dir + '"'],
+      { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } catch (e) {}
+  process.exit(ok ? 0 : 1);
+}
+
+// ---------- 自更新 API（全部 isLocalRequest 门禁） ----------
+function updateCheckOp(req, res) {
+  if (!isLocalRequest(req)) return sendJson(res, 403, { ok: false, error: 'local only' });
+  if (!_upd.checkedAt && _upd.state === 'idle') checkForUpdate(false).catch(() => {});
+  return sendJson(res, 200, Object.assign({ ok: true }, updSnapshot()));
+}
+async function updateDownloadOp(req, res) {
+  if (!isLocalRequest(req)) return sendJson(res, 403, { ok: false, error: 'local only' });
+  try {
+    const snap = await updateDownload();
+    return sendJson(res, 200, Object.assign({ ok: true }, snap));
+  } catch (e) {
+    return sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+  }
+}
+function updateInstallOp(req, res) {
+  if (!isLocalRequest(req)) return sendJson(res, 403, { ok: false, error: 'local only' });
+  try {
+    const snap = updateInstall();
+    return sendJson(res, 200, Object.assign({ ok: true }, snap));
+  } catch (e) {
+    return sendJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+  }
+}
+function updateSkipOp(req, res, data) {
+  if (!isLocalRequest(req)) return sendJson(res, 403, { ok: false, error: 'local only' });
+  const meta = loadUpdateMeta();
+  meta.skipped = (meta.skipped || []).map(String);
+  const v = String((data && data.version) || '');
+  if (v && meta.skipped.indexOf(v) < 0) meta.skipped.push(v);
+  saveUpdateMeta(meta);
+  if (_upd.state === 'available') _upd.state = 'idle';
+  return sendJson(res, 200, { ok: true, skipped: meta.skipped });
+}
+
 // ============ 入口分发（放文件末尾，确保所有 let 初始化完成后再执行） ============
 const argv = process.argv.slice(2);
 if (argv.includes('--licenses'))       console.log(THIRD_PARTY_NOTICES);
@@ -5503,7 +5890,21 @@ else if (argv.includes('--serve'))     runServer();
 else if (argv.includes('--stop'))      doStop();
 else if (argv.includes('--restart'))   doRestart();
 else if (argv.includes('--uninstall')) doUninstall();
+else if (argv.includes('--apply-update')) {
+  let spec = null;
+  try { spec = JSON.parse(argv[argv.indexOf('--apply-update') + 1]); } catch (e) {}
+  if (!spec || !spec.staged) { console.error('bad --apply-update'); process.exit(2); }
+  applyUpdateMain(spec).catch(e => {
+    try {
+      saveUpdateMeta(Object.assign(loadUpdateMeta(),
+        { result: 'failed', to: spec.ver || '', error: String((e && e.message) || e), at: Date.now() }));
+    } catch (e2) {}
+    process.exit(1);
+  });
+}
 else                                   doAuto().catch(e => {
-  showMsg(APP_NAME + ' 部署失败', String(e && e.message || e), 'Error');
+  // FIN_SILENT=1（自动更新换手续）时错误框也会卡死静默安装，只记日志
+  if (process.env.FIN_SILENT) log('deploy failed: ' + String((e && e.message) || e));
+  else showMsg(APP_NAME + ' 部署失败', String(e && e.message || e), 'Error');
   process.exit(1);
 });
