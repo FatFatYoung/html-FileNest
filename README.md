@@ -161,6 +161,7 @@ All API endpoints are protected by a webpage allowlist: the app's own UI origin 
 | POST | `/api/write` | Write text file `{path, content}` |
 | POST | `/api/open` | Open file/folder with system handler `{path}` |
 | POST | `/api/upload?path=<dir>&name=<file>` | Upload file (stream body) |
+| POST | `/api/share-copy` | Copy files to the Windows clipboard as a file drop `{paths: []}` (max 50, files only — folders reject) for sharing: paste (Ctrl+V) into a chat app and send. Local-machine callers only (403 for LAN peers); same path guards as the other file APIs (roots, path blacklist, blocked extensions) |
 
 ## Configuration
 
