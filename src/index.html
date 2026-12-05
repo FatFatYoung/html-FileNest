@@ -415,7 +415,7 @@ body {
 </div>
 <div class="context-menu" id="context-menu"></div>
 <div class="context-menu" id="new-menu"></div>
-  <div class="context-menu" id="share-menu"></div>
+
 <script>
 (function () {
   'use strict';
@@ -607,19 +607,8 @@ body {
     "双击按目标类型打开": "Double-click to open with the target's default app",
     "分享": "Share",
     "分享（{n} 个文件）": "Share ({n} files)",
-    "分享目标加载中…": "Loading share targets…",
-    "未检测到可分享的应用": "No shareable app detected",
-    "已交给 {app}，请在弹出的窗口选择联系人并发送": "Handed to {app} — pick a contact in its window and send",
-    "已在 Outlook 新建邮件（附件已添加）": "New Outlook message created (attachments added)",
-    "已复制 {n} 个文件到剪贴板": "Copied {n} file(s) to clipboard",
-    "已复制 {n} 个文件到剪贴板，已切换到 {app} — 选好联系人后按 Ctrl+V 粘贴发送": "Copied {n} file(s) to clipboard, switched to {app} — pick a contact, then press Ctrl+V to send",
-    "分享失败: ": "Share failed: ",
-    "复制到剪贴板": "Copy to clipboard",
-    "邮件(Outlook)": "Mail (Outlook)",
-    "微信": "WeChat",
-    "钉钉": "DingTalk",
-    "飞书": "Feishu",
-    "企业微信": "WeCom"
+    "已复制 {n} 个文件到剪贴板，去微信、QQ 等聊天窗口按 Ctrl+V 粘贴发送": "Copied {n} file(s) to clipboard — open WeChat, QQ or any chat and press Ctrl+V to paste and send",
+    "分享失败: ": "Share failed: "
   };
   var GROUP_NAMES_EN = {
     "文件夹": "Folders",
@@ -2489,24 +2478,6 @@ body {
       d.className = 'sep';
       contextMenuEl.appendChild(d);
     };
-    // 分享子菜单入口（hover 展开；点击先取坐标再关父菜单，避免 getBoundingClientRect 归零）
-    var addShare = function (label, files) {
-      var d = add(label, '📤', function () {});
-      shareMenuEl._files = files;
-      var open = function () {
-        var r = d.getBoundingClientRect();
-        if (!r.width) return;
-        showShareMenu(r.right + 4, r.top, files);
-      };
-      d.addEventListener('mouseenter', open);
-      d.addEventListener('mouseleave', scheduleHideShareMenu);
-      d.onclick = function () {
-        var r = d.getBoundingClientRect();
-        var x = r.right + 4, y = r.top;
-        hideContextMenu();
-        showShareMenu(x, y, files);
-      };
-    };
     if (item && item._recycleNode) {
       // —— 侧栏回收站节点右键：批量恢复 / 批量彻底删除（作用于回收站全部项目） ——
       add(tr('批量恢复到原位置'), '♻️', recycleRestoreAll);
@@ -2553,7 +2524,7 @@ body {
         var sel = selectedItems();
         if (sel.length > 1) {
           add(tr('打包下载'), '🗜️', function () { downloadZip(sel); });
-          if (canShare(sel)) addShare(tr('分享（{n} 个文件）', { n: sel.length }), sel);
+          if (canShare(sel)) add(tr('分享（{n} 个文件）', { n: sel.length }), '📤', function () { doShare(sel); });
           add(tr('批量重命名'), '🔤', function () { batchRename(sel); });
           sep();
           add(tr('批量复制到…'), '🔁', function () { copyBatch(sel); });
@@ -2571,7 +2542,7 @@ body {
             a.download = item.name;
             document.body.appendChild(a); a.click(); document.body.removeChild(a);
           });
-          if (canShare([item])) addShare(tr('分享'), [item]);
+          if (canShare([item])) add(tr('分享'), '📤', function () { doShare([item]); });
           if (IS_LOCAL) add(tr('用系统程序打开'), '🚀', function () { openWithSystem(item); });
 
         }
@@ -2733,89 +2704,21 @@ body {
     if (!newMenuEl.contains(e.target)) hideNewMenu();
   });
 
-  // —— 分享二级菜单（本机社交应用，2.5.0）：复用"新建"菜单 hover+click 展开模式 ——
-  var shareMenuEl = $('share-menu');
-  var shareTargets = null, shareLoading = false, shareMenuOpenAt = 0, shareMenuTimer = null;
+  // —— 分享（2.5.0，单机专属）：一级菜单点击 = 复制文件到剪贴板，用户去社交应用粘贴发送 ——
+  // 2026-12-02 杨总拍板：不做应用区分/二级菜单（微信/QQ/钉钉均无法直发），统一剪贴板 + 提示
   function canShare(files) {
-    // 拍板 4：选中项混有任何文件夹 → 分享菜单不出；压缩包虚拟路径不参与分享
+    // 拍板 4：选中项混有任何文件夹 → 分享不出；压缩包虚拟路径不参与分享
     return IS_LOCAL && files && files.length > 0 && files.every(function (f) {
       return f && f.type !== 'dir' && !f._zip && f.path && f.path.indexOf('::') < 0;
     });
   }
-  function showShareMenu(x, y, files) {
-    clearTimeout(shareMenuTimer);
-    shareMenuOpenAt = Date.now();
-    shareMenuEl.innerHTML = '';
-    function item(label, ico, fn) {
-      var d = document.createElement('div');
-      d.className = 'item';
-      d.innerHTML = '<span>' + ico + '</span><span></span>';
-      d.querySelector('span:last-child').textContent = label;
-      d.onclick = function (e) { e.stopPropagation(); hideContextMenu(); hideShareMenu(); fn(); };
-      shareMenuEl.appendChild(d);
-    }
-    if (!shareTargets) {
-      item(tr('分享目标加载中…'), '⏳', function () {});
-      loadShareTargets();
-    } else if (!shareTargets.length) {
-      item(tr('未检测到可分享的应用'), '🚫', function () {});
-    } else {
-      shareTargets.forEach(function (t) {
-        item(tr(t.label), t.icon || '📤', function () { doShare(t, files); });
-      });
-    }
-    shareMenuEl.classList.add('show');
-    var mw = shareMenuEl.offsetWidth, mh = shareMenuEl.offsetHeight;
-    if (x + mw > window.innerWidth)  x = window.innerWidth - mw - 4;
-    if (y + mh > window.innerHeight) y = window.innerHeight - mh - 4;
-    shareMenuEl.style.left = x + 'px';
-    shareMenuEl.style.top  = y + 'px';
-  }
-  function hideShareMenu() { shareMenuEl.classList.remove('show'); }
-  function scheduleHideShareMenu() {
-    clearTimeout(shareMenuTimer);
-    shareMenuTimer = setTimeout(hideShareMenu, 150);
-  }
-  shareMenuEl.addEventListener('mouseenter', function () { clearTimeout(shareMenuTimer); });
-  shareMenuEl.addEventListener('mouseleave', scheduleHideShareMenu);
-  function loadShareTargets() {
-    if (shareLoading) return;
-    shareLoading = true;
-    fetch('/api/share-targets', { credentials: 'same-origin' })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        shareTargets = (d && d.targets) || [];
-        shareLoading = false;
-        if (shareMenuEl.classList.contains('show')) {
-          var x = parseInt(shareMenuEl.style.left) || 0, y = parseInt(shareMenuEl.style.top) || 0;
-          hideShareMenu();
-          var files = shareMenuEl._files || [];
-          showShareMenu(x, y, files);
-        }
-      })
-      .catch(function () { shareTargets = []; shareLoading = false; });
-  }
-  function doShare(t, files) {
-    hideContextMenu();
-    hideShareMenu();
-    apiPost('/api/share-send', { target: t.id, paths: files.map(function (f) { return f.path; }) })
-      .then(function (d) {
-        if (d.mode === 'picker') {
-          showToast(tr('已交给 {app}，请在弹出的窗口选择联系人并发送', { app: tr(t.label) }));
-        } else if (d.mode === 'outlook') {
-          showToast(tr('已在 Outlook 新建邮件（附件已添加）'));
-        } else if (t.id === 'clipboard') {
-          showToast(tr('已复制 {n} 个文件到剪贴板', { n: files.length }));
-        } else {
-          showToast(tr('已复制 {n} 个文件到剪贴板，已切换到 {app} — 选好联系人后按 Ctrl+V 粘贴发送', { n: files.length, app: tr(t.label) }));
-        }
+  function doShare(files) {
+    apiPost('/api/share-copy', { paths: files.map(function (f) { return f.path; }) })
+      .then(function () {
+        showToast(tr('已复制 {n} 个文件到剪贴板，去微信、QQ 等聊天窗口按 Ctrl+V 粘贴发送', { n: files.length }));
       })
       .catch(function (e) { showToast(tr('分享失败: ') + e.message, 'error'); });
   }
-  document.addEventListener('click', function (e) {
-    if (Date.now() - shareMenuOpenAt < 350) return;
-    if (!shareMenuEl.contains(e.target)) hideShareMenu();
-  });
   function doRename(item) {
     openModal(tr('重命名'), item.name).then(function (name) {
       if (!name || name === item.name) return;
