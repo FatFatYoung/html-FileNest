@@ -607,7 +607,7 @@ body {
     "双击按目标类型打开": "Double-click to open with the target's default app",
     "分享": "Share",
     "分享（{n} 个文件）": "Share ({n} files)",
-    "已复制 {n} 个文件到剪贴板，去微信、QQ 等聊天窗口按 Ctrl+V 粘贴发送": "Copied {n} file(s) to clipboard — open WeChat, QQ or any chat and press Ctrl+V to paste and send",
+    "{n}个文件已就绪，在聊天窗口Ctrl+V粘贴即可完成分享": "Ready: {n} file(s) — press Ctrl+V in the chat window to share",
     "分享失败: ": "Share failed: "
   };
   var GROUP_NAMES_EN = {
@@ -2715,7 +2715,7 @@ body {
   function doShare(files) {
     apiPost('/api/share-copy', { paths: files.map(function (f) { return f.path; }) })
       .then(function () {
-        showToast(tr('已复制 {n} 个文件到剪贴板，去微信、QQ 等聊天窗口按 Ctrl+V 粘贴发送', { n: files.length }));
+        showToast(tr('{n}个文件已就绪，在聊天窗口Ctrl+V粘贴即可完成分享', { n: files.length }));
       })
       .catch(function (e) { showToast(tr('分享失败: ') + e.message, 'error'); });
   }

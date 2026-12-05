@@ -318,7 +318,7 @@ html-FileNest/
 **v2.5.0.0 (Latest)**
 
   **New features**
-  - **Share for files (single-machine)**: right-click one or more files → "Share" copies them to the clipboard as a file drop and shows a centered hint to paste (Ctrl+V) into your chat app (WeChat, QQ, DingTalk, …) and send — no per-app submenu, one action for every target. Folders are never shareable and a mixed file/folder selection shows no entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers).
+  - **Share for files (single-machine)**: right-click one or more files → "Share" copies them to the clipboard as a file drop and shows a centered hint that the files are ready — press Ctrl+V in the chat window to share. Folders are never shareable and a mixed file/folder selection shows no entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers).
 
   **Improvements**
   - **Operation feedback moved to a centered overlay toast** (previously small status-bar text): every operation result now appears as a large centered overlay on the main view with fade-in/out, green/red ring by result; the status bar now shows item counts only.
