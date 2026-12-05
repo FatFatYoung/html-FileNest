@@ -193,6 +193,20 @@ body {
 /* 工具栏排序/分组控件 */
 .toolbar select.search { width: 112px; cursor: pointer; }
 .btn.toggled { background: rgba(31,111,235,0.2); border-color: var(--accent); color: var(--accent-2); }
+/* 操作反馈：主界面居中醒目提示（2.5.0，替代原状态栏左下角小字） */
+.toast {
+  position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%) scale(0.96);
+  max-width: 72vw; padding: 20px 40px; border-radius: 14px;
+  background: rgba(18,18,22,0.93); color: #fff;
+  font-size: 24px; font-weight: 600; line-height: 1.5; text-align: center;
+  box-shadow: 0 18px 60px rgba(0,0,0,0.55), 0 0 0 1px rgba(255,255,255,0.08);
+  opacity: 0; pointer-events: none; z-index: 3000;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+  word-break: break-word;
+}
+.toast.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+.toast.ok    { box-shadow: 0 18px 60px rgba(0,0,0,0.55), 0 0 0 2px #2ecc71; }
+.toast.error { box-shadow: 0 18px 60px rgba(0,0,0,0.55), 0 0 0 2px #e74c3c; color: #ffd7d2; }
   .statusbar a { color: var(--text-2); text-decoration: none; }
   .statusbar a:hover { color: var(--accent-2); text-decoration: underline; }
 .statusbar {
@@ -374,6 +388,7 @@ body {
   </aside>
 </div>
 <input type="file" id="file-input" multiple style="display:none">
+<div id="toast"></div>
 <div class="modal-bg" id="modal-bg">
   <div class="modal">
     <div class="modal-title" id="modal-title"></div>
@@ -839,15 +854,16 @@ body {
     if (!item._iconEl || !item._iconEl.isConnected) return;
     item._iconEl.innerHTML = getIcon(item);
   }
+  // 操作反馈：主界面居中醒目浮层（2.5.0 起，所有反馈统一走这里；状态栏只显统计）
+  var toastEl = null, toastTimer = 0;
   function showToast(msg, type) {
-    var el = $('status-count');
-    var orig = el.textContent;
-    el.textContent = msg;
-    el.style.color = type === 'error' ? 'var(--danger)' : 'var(--ok)';
-    setTimeout(function () {
-      el.textContent = orig;
-      el.style.color = '';
-    }, 3000);
+    if (!toastEl) toastEl = $('toast');
+    toastEl.textContent = msg;
+    toastEl.className = 'toast ' + (type === 'error' ? 'error' : 'ok');
+    void toastEl.offsetWidth;   // 强制重排，连续调用也重播淡入
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 3000);
   }
   var modalResolve = null;
   var modalMode = 'input';   // 'input' | 'confirm'
