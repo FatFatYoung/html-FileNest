@@ -31,7 +31,7 @@ process.on('uncaughtException', (err) => {
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
 
 const APP_NAME    = 'html-FileNest';
-const SERVICE_VER = '2.4.2.0';
+const SERVICE_VER = '2.6.0.0';
 const HOST        = '127.0.0.1';  // 仅用于自家端口探活（portOpen）；实际监听绑定见 runServer() 的 bindHost，随 lan_mode 切换
 // 提权重启护栏（2026-12-06）：Start-Process -Verb RunAs 不继承环境变量，FIN_INSTALL_DIR
 // 会在 UAC 提权后丢失导致回落默认安装目录（沙箱/换手续链事故根因之一）。elevateSelf 用
