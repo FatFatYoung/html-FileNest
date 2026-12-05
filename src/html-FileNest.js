@@ -31,7 +31,7 @@ process.on('uncaughtException', (err) => {
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
 
 const APP_NAME    = 'html-FileNest';
-const SERVICE_VER = '2.4.1.0';
+const SERVICE_VER = '2.5.0.0';
 const HOST        = '127.0.0.1';  // 仅用于自家端口探活（portOpen）；实际监听绑定见 runServer() 的 bindHost，随 lan_mode 切换
 const INSTALL_DIR = process.env.FIN_INSTALL_DIR || 'C:\\html-FileNest';
 // 打包 exe 自身所在目录（便携运行时可能与 INSTALL_DIR 不同）；从源码运行时为 null
@@ -800,6 +800,7 @@ async function handleApi(req, res, p, q, cfg) {
       if (p === '/api/shortcut-info') return await shortcutInfoOp(res, q, cfg);
       if (p === '/api/archive-list') return await archiveList(res, q, cfg);
       if (p === '/api/archive-extract') return await archiveExtract(req, res, q, cfg);
+      if (p === '/api/share-targets') return await shareTargetsOp(req, res);
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
 
@@ -827,6 +828,7 @@ async function handleApi(req, res, p, q, cfg) {
       if (p === '/api/cp')     return await cpOp(res, data, cfg);
       if (p === '/api/write')  return await writeFileOp(res, data, cfg);
       if (p === '/api/open')   return await openOp(res, data, cfg);
+      if (p === '/api/share-send') return await shareSendOp(req, res, data, cfg);
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
 
@@ -5437,6 +5439,190 @@ function log(s) { try { console.log('[html-FileNest] ' + s); } catch (e) {} }
 // ============ UI 页面 ============
 // UI 已抽离为独立文件 index.html（部署于 INSTALL_DIR 或与本文件同目录），
 // 由 serveUI() 在运行时读取并对外提供，不再内嵌于本 JS 中。
+
+// ============ 分享到本机社交应用（2.5.0，单机专属，需求外零改动） ============
+// 拍板（2026-12-02）：仅本机客户端可用（isLocalRequest 门禁，LAN 对端 403）；文件夹/混合选中不出菜单（前端），
+// 后端另拒目录与压缩包虚拟路径；微信无公开投递接口 → 剪贴板 CF_HDROP + 窗口前置半自动；
+// Telegram 走 -sendpath（多文件多组参数）；邮件走 Outlook COM（新邮件 + 附件 + Display 弹联系人自选）；
+// QQ/TIM/钉钉/飞书/企微等：发送时按文件类型实时探测 shell 发送动词（Verbs()，本地化安全），命中即调起
+// 应用自己的联系人选择器；动词缺席/多文件 → 降剪贴板兜底（拍板 B 档），菜单永不缺席。
+const SHARE_TARGETS = [
+  { id: 'wechat',   label: '微信',        en: 'WeChat',          icon: '💬', procs: ['wechat', 'weixin'], channel: 'clipboard' },
+  { id: 'qq',       label: 'QQ',          en: 'QQ',              icon: '🐧', procs: ['qq'],              channel: 'verb', verb: 'qq' },
+  { id: 'tim',      label: 'TIM',         en: 'TIM',             icon: '🐧', procs: ['tim'],             channel: 'verb', verb: 'tim' },
+  { id: 'dingtalk', label: '钉钉',        en: 'DingTalk',        icon: '📯', procs: ['dingtalk'],        channel: 'verb', verb: 'dingtalk|钉钉' },
+  { id: 'feishu',   label: '飞书',        en: 'Feishu',          icon: '🪶', procs: ['feishu', 'lark'],  channel: 'verb', verb: 'feishu|lark|飞书' },
+  { id: 'wxwork',   label: '企业微信',     en: 'WeCom',           icon: '🏢', procs: ['wxwork'],          channel: 'verb', verb: 'wxwork|wecom|企业微信' },
+  { id: 'telegram', label: 'Telegram',    en: 'Telegram',        icon: '✈️', procs: ['telegram'],        channel: 'sendpath', verb: 'telegram' },
+  { id: 'whatsapp', label: 'WhatsApp',    en: 'WhatsApp',        icon: '🟢', procs: ['whatsapp'],        channel: 'verb', verb: 'whatsapp|共享|share|发送到' },
+  { id: 'mail',     label: '邮件(Outlook)', en: 'Mail (Outlook)', icon: '📧', procs: ['outlook', 'olk'], channel: 'outlook', anyState: true }
+];
+const SHARE_SCAN_PS = [
+  '$ErrorActionPreference = "SilentlyContinue"',
+  "$names = @('wechat','weixin','qq','tim','dingtalk','feishu','lark','wxwork','telegram','whatsapp','outlook','olk')",
+  '$running = @(Get-Process -Name $names | Select-Object -ExpandProperty Name -Unique | ForEach-Object { $_.ToLower() })',
+  '$outlook = [bool]((Test-Path \'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OUTLOOK.EXE\') -or (Test-Path \'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OUTLOOK.EXE\') -or (@(Get-Process -Name outlook,olk -ErrorAction SilentlyContinue).Count -gt 0))',
+  'ConvertTo-Json -InputObject @{ running = @($running); outlook = $outlook } -Compress'
+].join('\n');
+
+function sharePsQuote(s) { return String(s).replace(/'/g, "''"); }
+
+// PowerShell 执行（EncodedCommand 免引号注入 + -STA 剪贴板要求 + 超时强杀，gdiFallback 同款纪律）
+async function sharePsRun(script, timeoutMs) {
+  try {
+    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64')], { stdout: 'pipe', stderr: 'ignore' });
+    const killTimer = setTimeout(() => { try { proc.kill(); } catch (e) {} }, timeoutMs || 15000);
+    const out = await new Response(proc.stdout).text();
+    const code = await proc.exited;
+    clearTimeout(killTimer);
+    return { code, out: String(out || '').trim() };
+  } catch (e) { return { code: -1, out: 'ERR:' + String(e && e.message || e) }; }
+}
+
+function shareClipboardPs(files, procs) {
+  const list = files.map(f => '  [void]$l.Add(\'' + sharePsQuote(f) + '\')').join('\n');
+  const names = (procs || []).filter(Boolean);
+  const act = names.length ? [
+    "$p = Get-Process -Name '" + names.join("','") + "' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
+    'if ($p) {',
+    '  if (-not (\'ShareWin32\' -as [type])) { Add-Type -Namespace Share -Name Win32 -MemberDefinition \'[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);\' }',
+    '  [Share.Win32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null',
+    '}'
+  ] : [];
+  return [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$l = New-Object System.Collections.Specialized.StringCollection',
+    list,
+    '[System.Windows.Forms.Clipboard]::SetFileDropList($l)',
+    ...act,
+    '[Console]::Out.Write("OK")'
+  ].join('\n');
+}
+
+// shell 发送动词：Shell.Application 按显示名匹配（locale 安全），命中 DoIt() → 应用自己弹联系人选择器
+function shareVerbPs(file, verbRe) {
+  const dir = sharePsQuote(path.win32.dirname(String(file)));
+  const base = sharePsQuote(path.win32.basename(String(file)));
+  return [
+    '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
+    '$ErrorActionPreference = "Stop"',
+    'try {',
+    '  $sh = New-Object -ComObject Shell.Application',
+    "  $folder = $sh.Namespace('" + dir + "')",
+    "  $item = $folder.ParseName('" + base + "')",
+    '  if (-not $item) { [Console]::Out.Write("ERR:notfound"); exit 0 }',
+    '  $hit = $null',
+    "  foreach ($v in @($item.Verbs())) { if ($v.Name -and ($v.Name.Trim() -match '" + sharePsQuote(verbRe) + "')) { $hit = $v; break } }",
+    '  if ($hit) { $hit.DoIt(); [Console]::Out.Write("OK") } else { [Console]::Out.Write("NOVERB") }',
+    '} catch { [Console]::Out.Write("ERR:" + $_.Exception.Message) }'
+  ].join('\n');
+}
+
+function shareOutlookPs(files) {
+  const adds = files.map(f => '  [void]$m.Attachments.Add(\'' + sharePsQuote(f) + '\')').join('\n');
+  return [
+    '$ErrorActionPreference = "Stop"',
+    'try {',
+    '  $ol = New-Object -ComObject Outlook.Application',
+    '  $m = $ol.CreateItem(0)',
+    adds,
+    '  $m.Display()',
+    '  [Console]::Out.Write("OK")',
+    '} catch { [Console]::Out.Write("ERR:" + $_.Exception.Message) }'
+  ].join('\n');
+}
+
+let _shareTargetsCache = null, _shareTargetsAt = 0;
+async function shareTargetsOp(req, res) {
+  if (!isLocalRequest(req)) return sendJson(res, 403, { ok: false, error: 'local only' });
+  const now = Date.now();
+  if (_shareTargetsCache && now - _shareTargetsAt < 15000) return sendJson(res, 200, _shareTargetsCache);
+  const r = await sharePsRun(SHARE_SCAN_PS, 15000);
+  let info = { running: [], outlook: false };
+  try {
+    const j = JSON.parse(r.out || '{}');
+    if (j && typeof j === 'object') {
+      info.running = Array.isArray(j.running) ? j.running : [];
+      info.outlook = j.outlook === true;
+    }
+  } catch (e) {}
+  const running = new Set(info.running.map(x => String(x).toLowerCase()));
+  const targets = [];
+  for (const t of SHARE_TARGETS) {
+    const alive = t.procs.some(p => running.has(p)) || (t.anyState === true && info.outlook === true);
+    if (!alive) continue;
+    targets.push({ id: t.id, label: t.label, labelEn: t.en, icon: t.icon, channel: t.channel });
+  }
+  targets.push({ id: 'clipboard', label: '复制到剪贴板', labelEn: 'Copy to clipboard', icon: '📋', channel: 'clipboard' });
+  _shareTargetsCache = { ok: true, targets };
+  _shareTargetsAt = now;
+  return sendJson(res, 200, _shareTargetsCache);
+}
+
+async function shareSendOp(req, res, data, cfg) {
+  if (!isLocalRequest(req)) return sendJson(res, 403, { ok: false, error: 'local only' });
+  const targetId = String(data.target || '');
+  const t = SHARE_TARGETS.find(x => x.id === targetId)
+    || (targetId === 'clipboard' ? { id: 'clipboard', channel: 'clipboard', procs: [] } : null);
+  if (!t) return sendJson(res, 400, { ok: false, error: 'unknown target' });
+  const raw = Array.isArray(data.paths) ? data.paths : [];
+  if (!raw.length || raw.length > 50) return sendJson(res, 400, { ok: false, error: 'bad paths' });
+  // 路径安全：黑名单/越界/危险字符/压缩包虚拟路径全拒；目录拒（拍板 4：文件夹不参与分享）
+  const files = [];
+  for (const p0 of raw) {
+    const p = String(p0 || '');
+    if (!p || p.indexOf('::') >= 0) return sendJson(res, 400, { ok: false, error: 'archive entries not shareable' });
+    const extCheck = checkExtension(p, cfg);
+    if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
+    if (hasUnsafeName(p)) return sendJson(res, 400, { ok: false, error: 'invalid characters in path' });
+    const full = resolveAllowedPath(p, cfg);
+    const st = fs.statSync(full);
+    if (!st.isFile()) return sendJson(res, 400, { ok: false, error: 'only files can be shared' });
+    files.push(full);
+  }
+  const clipFallback = async () => {
+    const r = await sharePsRun(shareClipboardPs(files, t.procs), 15000);
+    if (r.out === 'OK') return sendJson(res, 200, { ok: true, mode: 'paste', target: t.id });
+    return sendJson(res, 500, { ok: false, error: 'clipboard failed: ' + r.out.slice(0, 200) });
+  };
+  if (t.channel === 'clipboard') return await clipFallback();
+  if (t.channel === 'sendpath') {
+    // Telegram -sendpath 多文件 = 多组参数（Telegram main.cpp 按对收集 → SendPathsToApplication 多路径）
+    try {
+      const r = await sharePsRun("$p = Get-Process -Name '" + t.procs.join('\',\'') +
+        "' -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1 -ExpandProperty Path; if ($p) { [Console]::Out.Write($p) }", 12000);
+      const exe = r.out || '';
+      if (exe && fs.existsSync(exe)) {
+        const args = [];
+        for (const f of files) args.push('-sendpath', f);
+        spawn(exe, args, { windowsHide: true, detached: true, stdio: 'ignore' }).unref();
+        return sendJson(res, 200, { ok: true, mode: 'picker', target: t.id });
+      }
+    } catch (e) {}
+    // 降级：动词（单文件）→ 剪贴板
+    if (files.length === 1 && t.verb) {
+      const r = await sharePsRun(shareVerbPs(files[0], t.verb), 15000);
+      if (r.out === 'OK') return sendJson(res, 200, { ok: true, mode: 'picker', target: t.id });
+    }
+    return await clipFallback();
+  }
+  if (t.channel === 'outlook') {
+    const r = await sharePsRun(shareOutlookPs(files), 25000);
+    if (r.out === 'OK') return sendJson(res, 200, { ok: true, mode: 'outlook', target: t.id });
+    return await clipFallback();
+  }
+  if (t.channel === 'verb') {
+    // 动词通道仅单文件（Shell.Application DoIt 单项）；多文件降剪贴板一次粘贴全部发出
+    if (files.length === 1 && t.verb) {
+      const r = await sharePsRun(shareVerbPs(files[0], t.verb), 15000);
+      if (r.out === 'OK') return sendJson(res, 200, { ok: true, mode: 'picker', target: t.id });
+    }
+    return await clipFallback();
+  }
+  return await clipFallback();
+}
 
 // ============ 入口分发（放文件末尾，确保所有 let 初始化完成后再执行） ============
 const argv = process.argv.slice(2);
