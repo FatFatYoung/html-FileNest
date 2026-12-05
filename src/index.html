@@ -608,6 +608,19 @@ body {
     "分享": "Share",
     "分享（{n} 个文件）": "Share ({n} files)",
     "{n}个文件已就绪，在聊天窗口Ctrl+V粘贴即可完成分享": "Ready: {n} file(s) — press Ctrl+V in the chat window to share",
+    "发现新版本 {v}（当前 {c}）": "New version {v} available (current {c})",
+    "查看更新": "View update",
+    "跳过此版本": "Skip this version",
+    "稍后": "Later",
+    "下载并安装": "Download & install",
+    "更新说明": "Release notes",
+    "更新将自动下载并安装，安装期间服务会短暂重启": "The update downloads and installs automatically; the service restarts briefly during installation.",
+    "正在下载 {p}%": "Downloading {p}%",
+    "下载完成，正在校验": "Download complete, verifying",
+    "正在安装，服务即将重启": "Installing; the service will restart shortly",
+    "升级完成": "Update complete",
+    "升级失败，已回滚：{e}": "Update failed and rolled back: {e}",
+    "已是最新版本": "Already up to date",
     "分享失败: ": "Share failed: "
   };
   var GROUP_NAMES_EN = {
@@ -3136,6 +3149,156 @@ body {
   })();
   applyI18n();
   init();
+  /* ===== 自更新（2.4.2.0）：横幅 + 更新对话框 + 进度；非本机客户端隐藏，绝不自动安装 ===== */
+  var UPD = { snap: null, banner: null, dlg: null, timer: 0, installing: false, preVer: '' };
+  function updEls() {
+    if (UPD.banner) return;
+    var b = document.createElement('div');
+    b.id = 'fn-update-banner';
+    b.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:3000;' +
+      'background:#1f6feb;color:#fff;padding:8px 14px;border-radius:8px;display:none;' +
+      'box-shadow:0 4px 16px rgba(0,0,0,.35);font-size:13px;align-items:center;gap:10px;max-width:84vw';
+    document.body.appendChild(b);
+    UPD.banner = b;
+    var d = document.createElement('div');
+    d.id = 'fn-update-dlg';
+    d.style.cssText = 'position:fixed;inset:0;z-index:3100;background:rgba(0,0,0,.45);display:none;' +
+      'align-items:center;justify-content:center';
+    d.innerHTML = '<div style="background:#fff;color:#222;border-radius:10px;padding:18px 20px;width:430px;max-width:88vw;box-shadow:0 8px 30px rgba(0,0,0,.3)">' +
+      '<div id="fn-upd-title" style="font-size:15px;font-weight:600;margin-bottom:8px"></div>' +
+      '<div id="fn-upd-notes" style="font-size:12px;max-height:180px;overflow:auto;white-space:pre-wrap;background:#f6f8fa;padding:8px;border-radius:6px;margin-bottom:8px"></div>' +
+      '<div id="fn-upd-info" style="font-size:12px;color:#666;margin-bottom:10px;min-height:16px"></div>' +
+      '<div id="fn-upd-barwrap" style="display:none;height:8px;background:#eaeef2;border-radius:4px;overflow:hidden;margin-bottom:12px"><div id="fn-upd-bar" style="height:100%;width:0;background:#1f6feb;transition:width .3s"></div></div>' +
+      '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">' +
+      '<button class="btn" id="fn-upd-skip"></button>' +
+      '<button class="btn" id="fn-upd-later"></button>' +
+      '<button class="btn primary" id="fn-upd-go"></button>' +
+      '</div></div>';
+    document.body.appendChild(d);
+    UPD.dlg = d;
+    d.querySelector('#fn-upd-skip').onclick = function () { UPD.dlg.style.display = 'none'; updSkip(); };
+    d.querySelector('#fn-upd-later').onclick = function () { UPD.dlg.style.display = 'none'; };
+    d.querySelector('#fn-upd-go').onclick = function () { updGo(); };
+  }
+  function updOpenDlg() {
+    updEls();
+    var s = UPD.snap; if (!s) return;
+    var d = UPD.dlg;
+    d.querySelector('#fn-upd-title').textContent = tr('更新说明') + ' v' + s.latest + '（v' + s.current + '）';
+    d.querySelector('#fn-upd-notes').textContent = s.notes || '';
+    d.querySelector('#fn-upd-info').textContent = tr('更新将自动下载并安装，安装期间服务会短暂重启');
+    d.querySelector('#fn-upd-barwrap').style.display = 'none';
+    d.querySelector('#fn-upd-bar').style.width = '0';
+    d.querySelector('#fn-upd-skip').textContent = tr('跳过此版本');
+    d.querySelector('#fn-upd-later').textContent = tr('稍后');
+    d.querySelector('#fn-upd-go').textContent = tr('下载并安装');
+    d.querySelector('#fn-upd-go').disabled = false;
+    d.style.display = 'flex';
+  }
+  function updSkip() {
+    if (!UPD.snap) return;
+    apiPost('/api/update-skip', { version: UPD.snap.latest })['catch'](function () {});
+    if (UPD.banner) UPD.banner.style.display = 'none';
+  }
+  function updUpgraded() {
+    clearInterval(UPD.timer);
+    try { localStorage.removeItem('fn_upd_state'); } catch (e) {}
+    if (UPD.dlg) UPD.dlg.style.display = 'none';
+    if (UPD.banner) UPD.banner.style.display = 'none';
+    showToast(tr('升级完成'));
+    setTimeout(function () { location.reload(); }, 2500);
+  }
+  function updGo() {
+    var s = UPD.snap; if (!s || UPD.installing) return;
+    updEls();
+    var info = UPD.dlg.querySelector('#fn-upd-info');
+    var barwrap = UPD.dlg.querySelector('#fn-upd-barwrap');
+    var bar = UPD.dlg.querySelector('#fn-upd-bar');
+    UPD.dlg.querySelector('#fn-upd-go').disabled = true;
+    barwrap.style.display = 'block';
+    info.textContent = tr('正在下载 {p}%', { p: 0 });
+    UPD.preVer = s.current;
+    clearInterval(UPD.timer);
+    UPD.timer = setInterval(function () {
+      updGet().then(function (r) {
+        if (!r || r === 'err') return;
+        if (r.state === 'downloading' && r.assetSize) {
+          var p = Math.min(100, Math.round((r.dlBytes || 0) * 100 / r.assetSize));
+          bar.style.width = p + '%';
+          info.textContent = tr('正在下载 {p}%', { p: p });
+        }
+      });
+    }, 2000);
+    apiPost('/api/update-download', {}).then(function () {
+      info.textContent = tr('下载完成，正在校验');
+      UPD.installing = true;
+      try { localStorage.setItem('fn_upd_state', 'installing'); } catch (e) {}
+      return apiPost('/api/update-install', {});
+    }).then(function () {
+      info.textContent = tr('正在安装，服务即将重启');
+    })['catch'](function (e) {
+      UPD.installing = false;
+      try { localStorage.removeItem('fn_upd_state'); } catch (e2) {}
+      UPD.dlg.querySelector('#fn-upd-go').disabled = false;
+      barwrap.style.display = 'none';
+      info.textContent = tr('升级失败，已回滚：{e}', { e: String((e && e.message) || e) });
+    });
+  }
+  function updGet() {
+    return fetch('/api/update-check', { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 404) return null;
+      return r.json();
+    })['catch'](function () { return 'err'; });
+  }
+  function updRender() {
+    updEls();
+    var s = UPD.snap, b = UPD.banner;
+    if (!s) return;
+    if (s.state === 'available') {
+      b.style.display = 'flex';
+      b.innerHTML = '<span>' + tr('发现新版本 {v}（当前 {c}）', { v: 'v' + s.latest, c: 'v' + s.current }) + '</span>' +
+        '<button class="btn" id="fn-upd-open" style="padding:2px 10px">' + tr('查看更新') + '</button>' +
+        '<button class="btn" id="fn-upd-skip2" style="padding:2px 10px">' + tr('跳过此版本') + '</button>';
+      b.querySelector('#fn-upd-open').onclick = function () { updOpenDlg(); };
+      b.querySelector('#fn-upd-skip2').onclick = function () { updSkip(); };
+    } else if (s.state === 'installing' || UPD.installing) {
+      b.style.display = 'flex';
+      b.innerHTML = '<span>' + tr('正在安装，服务即将重启') + '</span>';
+    } else if (s.lastResult === 'failed') {
+      b.style.display = 'flex';
+      b.innerHTML = '<span>' + tr('升级失败，已回滚：{e}', { e: s.lastError || '' }) + '</span>' +
+        '<button class="btn" id="fn-upd-close" style="padding:2px 10px">✕</button>';
+      b.querySelector('#fn-upd-close').onclick = function () {
+        b.style.display = 'none';
+        apiPost('/api/update-skip', { version: s.lastTo || '' })['catch'](function () {});
+      };
+    } else {
+      b.style.display = 'none';
+    }
+  }
+  function updPoll() {
+    if (typeof IS_LOCAL !== 'undefined' && IS_LOCAL === false) return;
+    updGet().then(function (r) {
+      if (r === 'err') return;
+      if (r === null) {
+        // /api/update-check 404 = 已经换到没有自更新接口的新版
+        if (UPD.installing || localStorage.getItem('fn_upd_state') === 'installing') updUpgraded();
+        return;
+      }
+      UPD.snap = r;
+      if (UPD.installing) {
+        if (r.current && UPD.preVer && r.current !== UPD.preVer) { updUpgraded(); return; }
+        return;
+      }
+      updRender();
+    });
+  }
+  setTimeout(updPoll, 3000);
+  setInterval(updPoll, 60000);
+  if (localStorage.getItem('fn_upd_state') === 'installing') {
+    UPD.installing = true;
+    setInterval(updPoll, 5000);
+  }
 })();
 </script>
 </body>
