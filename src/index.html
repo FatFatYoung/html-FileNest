@@ -618,7 +618,7 @@ body {
     "已交给 {app}，请在弹出的窗口选择联系人并发送": "Handed to {app} — pick a contact in its window and send",
     "已在 Outlook 新建邮件（附件已添加）": "New Outlook message created (attachments added)",
     "已复制 {n} 个文件到剪贴板": "Copied {n} file(s) to clipboard",
-    "已复制 {n} 个文件到剪贴板，{app} 已前置 — 选好联系人后 Ctrl+V 发送": "Copied {n} file(s) to clipboard, {app} brought forward — pick a contact, then Ctrl+V to send",
+    "已复制 {n} 个文件到剪贴板，已切换到 {app} — 选好联系人后按 Ctrl+V 粘贴发送": "Copied {n} file(s) to clipboard, switched to {app} — pick a contact, then press Ctrl+V to send",
     "分享失败: ": "Share failed: ",
     "复制到剪贴板": "Copy to clipboard",
     "邮件(Outlook)": "Mail (Outlook)",
@@ -2751,7 +2751,7 @@ body {
       d.className = 'item';
       d.innerHTML = '<span>' + ico + '</span><span></span>';
       d.querySelector('span:last-child').textContent = label;
-      d.onclick = function (e) { e.stopPropagation(); hideShareMenu(); fn(); };
+      d.onclick = function (e) { e.stopPropagation(); hideContextMenu(); hideShareMenu(); fn(); };
       shareMenuEl.appendChild(d);
     }
     if (!shareTargets) {
@@ -2796,6 +2796,7 @@ body {
       .catch(function () { shareTargets = []; shareLoading = false; });
   }
   function doShare(t, files) {
+    hideContextMenu();
     hideShareMenu();
     apiPost('/api/share-send', { target: t.id, paths: files.map(function (f) { return f.path; }) })
       .then(function (d) {
@@ -2806,7 +2807,7 @@ body {
         } else if (t.id === 'clipboard') {
           showToast(tr('已复制 {n} 个文件到剪贴板', { n: files.length }));
         } else {
-          showToast(tr('已复制 {n} 个文件到剪贴板，{app} 已前置 — 选好联系人后 Ctrl+V 发送', { n: files.length, app: tr(t.label) }));
+          showToast(tr('已复制 {n} 个文件到剪贴板，已切换到 {app} — 选好联系人后按 Ctrl+V 粘贴发送', { n: files.length, app: tr(t.label) }));
         }
       })
       .catch(function (e) { showToast(tr('分享失败: ') + e.message, 'error'); });
