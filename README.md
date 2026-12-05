@@ -318,7 +318,7 @@ html-FileNest/
 **v2.5.0.0 (Latest)**
 
   **New features**
-  - **Share menu for files (single-machine)**: right-click one or more files → "Share" submenu listing locally running shareable apps (WeChat, QQ/TIM, DingTalk, Feishu, WeCom, Telegram, WhatsApp, Outlook mail) plus "Copy to clipboard". Telegram hands files over via `-sendpath` (stages its own picker); Outlook opens a new message with attachments; apps with a shell "send to" verb open their own contact picker; WeChat and any multi-file send without a multi-capable channel fall back to a clipboard file-drop with window activation (paste once to send all). Folders are never shareable; a mixed file/folder selection shows no share entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers).
+  - **Share for files (single-machine)**: right-click one or more files → "Share" copies them to the clipboard as a file drop and shows a centered hint to paste (Ctrl+V) into your chat app (WeChat, QQ, DingTalk, …) and send — no per-app submenu, one action for every target. Folders are never shareable and a mixed file/folder selection shows no entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers).
 
   **Improvements**
   - **Operation feedback moved to a centered overlay toast** (previously small status-bar text): every operation result now appears as a large centered overlay on the main view with fade-in/out, green/red ring by result; the status bar now shows item counts only.
