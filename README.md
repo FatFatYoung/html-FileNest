@@ -318,10 +318,10 @@ html-FileNest/
 
 ## Changelog
 
-**v2.7.0.0 (Latest)**
+**v2.6.1.0 (Latest)**
 
-  **New features**
-  - **Version badge and manual update entry**: the sidebar product name now shows the current version in small text beside it. When a newer version is available an orange dot appears at the top-right of the version text; clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry alongside the automatic banner, and clicking when already up to date shows a centered "You are on the latest version" toast. The click entry is available to host-local clients only, consistent with the update feature itself.
+  **Fixes**
+  - **Update module manual entry (missing in 2.6.0.0)**: the update module could previously only be opened from the update banner; the sidebar product name now shows the current version in small text beside it, an orange dot appears at its top-right when a newer version exists, and clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry. Clicking when already up to date shows a centered "You are on the latest version" toast; the click entry is available to host-local clients only, consistent with the update feature itself.
 
   **v2.6.0.0**
 
