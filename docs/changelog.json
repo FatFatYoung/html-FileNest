@@ -1,5 +1,10 @@
 [
   {
+    "version": "2.6.1.0",
+    "date": "2026-12-06",
+    "notes": "**Fixes**\n- **Update module manual entry (missing in 2.6.0.0)**: the sidebar product name now shows the current version in small text beside it, an orange dot appears at its top-right when a newer version exists, and clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry. Clicking when already up to date shows a \"You are on the latest version\" toast; host-local clients only.\n- **Grouped view flicker while scrolling**: file rows used to peek through the strip between the toolbar and a pinned group header while scrolling (stray icon bottoms and sliced name fragments above the header); the header now docks flush to the top of the list so scrolling content never shows above it.\n- **Footer copyright link**: the © FatFatYoung link now opens the product homepage."
+  },
+  {
     "version": "2.6.0.0",
     "date": "2026-12-05",
     "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after explicit confirmation the update is downloaded, verified (SHA-256 when published, plus size/PE/version metadata) and installed in place via the new build's own installer, with automatic rollback if the health check fails. User config, certificates and the index database are preserved across updates. Updates are never installed silently and are only available to host-local clients."
@@ -53,10 +58,5 @@
     "version": "2.1.0.4",
     "date": "2026-11-16",
     "notes": "## New features\r\n- **File thumbnails in list icons (images / PSD / AI)**: new `GET /api/thumb` returns a low-resolution (64px-edge JPEG) thumbnail for image files, PSD/PSB and AI files, with SVG passthrough; files without an extractable thumbnail keep their type icon. Icons swap progressively as each thumbnail arrives (visible rows first, 3 concurrent requests) and never block directory loading. Thumbnails are generated in-process and cached under `cacheDir/thumbs`, keyed by mtime+size.\r\n- **Viewport-driven thumbnail loading**: only rows in the current viewport request thumbnails; scrolling away cancels in-flight loads and coming back resumes them — jumping deep into a 10k-entry folder loads the rows you see instead of crawling from the top.\r\n\r\n## License compliance\r\n- Third-party notices now include jimp 1.6.1 (with bundled jpeg-js / pngjs / tinycolor2)."
-  },
-  {
-    "version": "2.1.0.3",
-    "date": "2026-11-16",
-    "notes": "## New features\n- **New folder-open flow (\"enter first, read once, stream in\")**: opening a folder enters it immediately with a \"Loading\" state, reads the complete listing in one request pre-sorted by the user's chosen sort order (sorted at the source), then streams the files into the page in batches. The UI no longer uses the two-phase `fast=1` + `stat-batch` backfill - one request per folder open instead of one plus a series of backfill calls. (`GET /api/ls?fast=1` and `POST /api/stat-batch` remain available for API consumers.)\n- `GET /api/ls` accepts `sort=<key>` (name / size / mtime / type) and `asc=0/1` to return the listing in the requested order - folders always first, name as tiebreaker, same semantics as the UI sort. `sort=size/mtime` implies a full stat read even with `fast=1`, so the order is always exact.\n\n## Improvements\n- Dead network shares no longer stall the server: an unreachable UNC host is rejected instantly for 5 minutes after its first slow failure instead of repeatedly blocking the fs thread pool, and network share enumeration now has a 15-second timeout, negative caching and startup warm-up - a dead SMB mapping can no longer drag the drives page.\n\n## Fixes\n-"
   }
 ]

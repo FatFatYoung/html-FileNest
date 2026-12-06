@@ -1,17 +1,17 @@
 {
   "schema": 1,
   "name": "html-FileNest",
-  "version": "2.6.0.0",
-  "pub_date": "2026-12-05",
-  "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after explicit confirmation the update is downloaded, verified (SHA-256 when published, plus size/PE/version metadata) and installed in place via the new build's own installer, with automatic rollback if the health check fails. User config, certificates and the index database are preserved across updates. Updates are never installed silently and are only available to host-local clients.",
+  "version": "2.6.1.0",
+  "pub_date": "2026-12-06",
+  "notes": "**Fixes**\n- **Update module manual entry (missing in 2.6.0.0)**: the sidebar product name now shows the current version in small text beside it, an orange dot appears at its top-right when a newer version exists, and clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry. Clicking when already up to date shows a \"You are on the latest version\" toast; host-local clients only.\n- **Grouped view flicker while scrolling**: file rows used to peek through the strip between the toolbar and a pinned group header while scrolling (stray icon bottoms and sliced name fragments above the header); the header now docks flush to the top of the list so scrolling content never shows above it.\n- **Footer copyright link**: the © FatFatYoung link now opens the product homepage.",
   "downloads": [
     {
       "os": "windows",
       "arch": "x64",
-      "url": "https://github.com/FatFatYoung/html-FileNest/releases/download/v2.6.0.0/html-FileNest-2.6.0.0-x64.exe",
+      "url": "https://github.com/FatFatYoung/html-FileNest/releases/download/v2.6.1.0/html-FileNest-2.6.1.0-x64.exe",
       "mirrors": [],
-      "sha256": "f17726aea1a9de2efd76ac9b6713dccc6c3e76e640ddadc5b66e72956c6dcf06",
-      "size": 149827072
+      "sha256": "dadf3d5362e3431404c04c0459f2378c85f4903f4045ed70059b3e291e4d677f",
+      "size": 149830144
     }
   ]
 }
