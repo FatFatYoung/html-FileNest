@@ -2,7 +2,7 @@
   {
     "version": "2.6.0.0",
     "date": "2026-12-05",
-    "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after\n  explicit confirmation the update is downloaded, verified (SHA-256 when published,\n  plus size/PE/version metadata) and installed in place via the new build's own\n  installer, with automatic rollback if the health check fails. User config,\n  certificates and the index database are preserved across updates. Updates are\n  never installed silently and are only available to host-local clients.\n\n**Rebuild (same day, in-place)**\n- Download verification now takes the SHA-256 from GitHub's asset digest (the sha256 label next to the attachment); the .sha256 sidecar file is no longer published - the digest label is the single verification source."
+    "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after\n  explicit confirmation the update is downloaded, verified (SHA-256 when published,\n  plus size/PE/version metadata) and installed in place via the new build's own\n  installer, with automatic rollback if the health check fails. User config,\n  certificates and the index database are preserved across updates. Updates are\n  never installed silently and are only available to host-local clients."
   },
   {
     "version": "2.5.0.0",
