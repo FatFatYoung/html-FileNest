@@ -98,6 +98,9 @@ body {
   padding: 8px 12px; background: var(--bg-2);
   border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: 6px;
+  /* 顶部 12px 呼吸位放这里而非 .file-list 的 padding-top：padding 区属于滚动视口，
+     粘顶分组头只贴到内容盒边，滚动时行会从分组头上方的 12px 缝里穿帮（2026-12-06） */
+  margin-bottom: 12px;
 }
 .icon-btn {
   width: 32px; height: 32px; flex-shrink: 0;
@@ -135,7 +138,7 @@ body {
 .btn.primary:hover { background: #388bfd; }
 .btn.danger { background: transparent; border-color: var(--danger); color: var(--danger); }
 .btn.danger:hover { background: rgba(248,81,73,0.15); }
-.file-list { flex: 1; overflow-y: auto; padding: 12px; }
+.file-list { flex: 1; overflow-y: auto; padding: 0 12px 12px 12px; }
 .file-list.grid-view {
   display: grid;
   /* 网格最小宽度从 110px 增大到 150px，减少缩放时文件名被截断的概率 */
