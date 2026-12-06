@@ -2,6 +2,8 @@
 
 > Web-based local file manager — browse, preview, upload, and manage files from your browser. Single EXE, zero dependencies, no installation.
 
+🌐 **Website**: [fatfatyoung.github.io/html-FileNest](https://fatfatyoung.github.io/html-FileNest/) — downloads, changelog, and the auto-update manifest ([latest.json](https://fatfatyoung.github.io/html-FileNest/latest.json)).
+
 ## Introduction
 
 html-FileNest is a lightweight web-based file manager that runs locally on Windows. It provides a clean, modern UI (similar to VS Code's file explorer) for browsing directories, previewing files, uploading/downloading, and performing file operations — all from a web browser.
