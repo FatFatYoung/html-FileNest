@@ -318,7 +318,12 @@ html-FileNest/
 
 ## Changelog
 
-**v2.6.0.0 (Latest)**
+**v2.7.0.0 (Latest)**
+
+  **New features**
+  - **Version badge and manual update entry**: the sidebar product name now shows the current version in small text beside it. When a newer version is available an orange dot appears at the top-right of the version text; clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry alongside the automatic banner, and clicking when already up to date shows a centered "You are on the latest version" toast. The click entry is available to host-local clients only, consistent with the update feature itself.
+
+  **v2.6.0.0**
 
   **New features**
   - **Auto update**: the service silently checks GitHub Releases (30s after startup, then every 4 hours) and shows a banner when a newer version is available. After explicit user confirmation the update is downloaded, verified (SHA-256 when published by the release, plus size/PE/version metadata), and installed in place via the new build's own installer; if the post-restart health check fails it rolls back to the previous version automatically. User config, certificates and the index database are preserved across updates. Updates never install themselves silently and are only available to host-local clients.
