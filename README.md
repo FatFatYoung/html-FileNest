@@ -323,6 +323,7 @@ html-FileNest/
   **Fixes**
   - **Update module manual entry (missing in 2.6.0.0)**: the update module could previously only be opened from the update banner; the sidebar product name now shows the current version in small text beside it, an orange dot appears at its top-right when a newer version exists, and clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry. Clicking when already up to date shows a centered "You are on the latest version" toast; the click entry is available to host-local clients only, consistent with the update feature itself.
   - **Grouped view flicker while scrolling**: file rows used to peek through the 12px strip between the toolbar and a pinned group header while scrolling (stray icon bottoms and sliced name fragments showing above the header); the header now docks flush to the top of the list so scrolling content never shows above it.
+  - **Footer copyright link**: the © FatFatYoung link at the bottom right now opens the product homepage (https://fatfatyoung.github.io/html-FileNest) instead of the GitHub profile.
 
   **v2.6.0.0**
 
