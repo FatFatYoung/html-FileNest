@@ -42,6 +42,20 @@ body {
   width: 8px; height: 8px; border-radius: 50%;
   background: var(--ok); box-shadow: 0 0 8px var(--ok);
 }
+/* —— 版本号小字（产品名旁）+ 新版本小圆点（右上角）；点击=手动检查更新入口 —— */
+.sidebar .logo .logo-ver {
+  position: relative; margin-left: 2px;
+  font-size: 10px; font-weight: 400; color: var(--muted, #8b949e);
+  user-select: none;
+}
+.sidebar .logo .logo-ver.can-check { cursor: pointer; }
+.sidebar .logo .logo-ver.can-check:hover { color: var(--accent, #1f6feb); }
+.sidebar .logo .logo-ver .vdot {
+  position: absolute; top: -2px; right: -4px;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #f0883e; display: none;
+}
+.sidebar .logo .logo-ver .vdot.on { display: block; }
 .sidebar .list { flex: 1; overflow-y: auto; }
 /* —— 侧栏底部：重启服务按钮（上）+ 语言切换按钮（下）（内嵌 SVG 图标，不依赖字体字形）—— */
 .sidebar-footer {
@@ -336,7 +350,7 @@ body {
 <body>
 <div class="app" id="app">
   <aside class="sidebar">
-    <div class="logo"><span class="dot"></span>html-FileNest</div>
+    <div class="logo"><span class="dot"></span>html-FileNest<span class="logo-ver can-check" id="logo-ver"><span id="logo-ver-text"></span><span class="vdot" id="logo-ver-dot"></span></span></div>
     <div class="list" id="tree-container">
       <div class="section-title" data-i18n="目录树">目录树</div>
       <div id="tree"></div>
@@ -615,6 +629,8 @@ body {
     "下载并安装": "Download & install",
     "更新说明": "Release notes",
     "更新将自动下载并安装，安装期间服务会短暂重启": "The update downloads and installs automatically; the service restarts briefly during installation.",
+    "当前已是最新版本": "You are on the latest version",
+    "检查更新失败，请稍后重试": "Update check failed, please try again later",
     "正在下载 {p}%": "Downloading {p}%",
     "下载完成，正在校验": "Download complete, verifying",
     "正在安装，服务即将重启": "Installing; the service will restart shortly",
@@ -3118,7 +3134,11 @@ body {
       if (!IS_LOCAL) {
         var po = document.getElementById('preview-open');
         if (po) po.style.display = 'none';
+        var lv0 = document.getElementById('logo-ver');
+        if (lv0) lv0.classList.remove('can-check');   // 非本机客户端隐藏更新入口
       }
+      var lvt = document.getElementById('logo-ver-text');
+      if (lvt && d && d.version) lvt.textContent = 'v' + d.version;
     }).catch(function () {});
 
     loadFavorites();
@@ -3254,6 +3274,8 @@ body {
     updEls();
     var s = UPD.snap, b = UPD.banner;
     if (!s) return;
+    var vd = document.getElementById('logo-ver-dot');
+    if (vd) vd.classList.toggle('on', s.state === 'available');
     if (s.state === 'available') {
       b.style.display = 'flex';
       b.innerHTML = '<span>' + tr('发现新版本 {v}（当前 {c}）', { v: 'v' + s.latest, c: 'v' + s.current }) + '</span>' +
@@ -3276,6 +3298,18 @@ body {
       b.style.display = 'none';
     }
   }
+  /* —— 版本号小字点击 = 手动检查更新入口：有新版/更新进行中→更新模块；已最新→提示 —— */
+  function updVerClick() {
+    if (IS_LOCAL === false) return;
+    if (UPD.snap && UPD.snap.state && UPD.snap.state !== 'idle') { updOpenDlg(); return; }
+    updGet().then(function (r) {
+      if (r === 'err' || r === null) { showToast(tr('检查更新失败，请稍后重试'), 'error'); return; }
+      UPD.snap = r;
+      updRender();
+      if (r.state && r.state !== 'idle') { updOpenDlg(); return; }
+      showToast(tr('当前已是最新版本'));
+    });
+  }
   function updPoll() {
     if (typeof IS_LOCAL !== 'undefined' && IS_LOCAL === false) return;
     updGet().then(function (r) {
@@ -3293,6 +3327,8 @@ body {
       updRender();
     });
   }
+  var lv = document.getElementById('logo-ver');
+  if (lv) lv.onclick = updVerClick;
   setTimeout(updPoll, 3000);
   setInterval(updPoll, 60000);
   if (localStorage.getItem('fn_upd_state') === 'installing') {
