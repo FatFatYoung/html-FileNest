@@ -5543,7 +5543,7 @@ function compareVer(a, b) {
 }
 let _upd = {
   state: 'idle',          // idle | available | downloading | ready | installing | failed
-  latest: '', notes: '', assetName: '', assetSize: 0, assetUrl: '', mirrorUrls: [],
+  latest: '', notes: '', assetName: '', assetSize: 0, assetUrl: '',
   sha256: '', sha256Url: '', dlPath: '', dlBytes: 0, dlSha256: '',
   error: '', checkedAt: 0
 };
@@ -5555,57 +5555,12 @@ function updSnapshot() {
     lastResult: meta.result || '', lastTo: meta.to || '', lastError: meta.error || ''
   });
 }
-// 镜像前缀列表：config.update.mirrors（如 ["https://mirror.example/"]，前缀+原 URL 改写）
-function updMirrorPrefixes() {
-  try {
-    const u = loadConfig().update || {};
-    return Array.isArray(u.mirrors) ? u.mirrors.filter(x => typeof x === 'string' && x) : [];
-  } catch (e) { return []; }
-}
-// 检测源①：官网更新清单 latest.json（镜像源，国内可达性好；带严格 SHA-256）
-async function checkViaManifest() {
-  const cfg = loadConfig();
-  const url = (cfg.update && cfg.update.manifest_url) || 'https://fatfatyoung.github.io/html-FileNest/latest.json';
-  const ac = new AbortController();
-  const to = setTimeout(() => ac.abort(), 8000);
-  try {
-    const r = await fetch(url, {
-      signal: ac.signal,
-      headers: { 'User-Agent': 'html-FileNest', Accept: 'application/json' }
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json();
-    const ver = String(j.version || '').replace(/^[vV]/, '');
-    if (!/^\d+\.\d+\.\d+\.\d+$/.test(ver)) throw new Error('bad manifest version');
-    const d = (j.downloads || [])[0] || {};
-    if (!d.url) throw new Error('manifest has no download url');
-    _upd.latest = ver;
-    _upd.notes = String(j.notes || '').slice(0, 2000);
-    _upd.assetUrl = String(d.url);
-    _upd.assetName = String(d.url).split('/').pop() || ('html-FileNest-' + ver + '-x64.exe');
-    _upd.assetSize = d.size || 0;
-    _upd.sha256 = /^[a-f0-9]{64}$/i.test(d.sha256 || '') ? String(d.sha256).toLowerCase() : '';
-    _upd.sha256Url = '';
-    // 镜像候选：config 前缀改写 + 清单里发布方填的镜像直链
-    _upd.mirrorUrls = updMirrorPrefixes().map(m => m + _upd.assetUrl)
-      .concat(Array.isArray(d.mirrors) ? d.mirrors.filter(x => typeof x === 'string' && x) : []);
-    const skipped = (loadUpdateMeta().skipped || []).map(String);
-    if (compareVer(ver, SERVICE_VER) > 0 && skipped.indexOf(ver) < 0) {
-      _upd.state = 'available';
-      _upd.error = '';
-      log('update: ' + SERVICE_VER + ' -> ' + ver + ' available (manifest ' + url + ')');
-    } else {
-      _upd.state = 'idle';
-    }
-  } finally {
-    clearTimeout(to);
-  }
-}
-// 检测源②：GitHub Releases API（官网清单不可达时的兜底）
-async function checkViaGitHub() {
+async function checkForUpdate(manual) {
+  if (_upd.state === 'downloading' || _upd.state === 'installing' || _upd.state === 'ready') return;
   const ac = new AbortController();
   const to = setTimeout(() => ac.abort(), 10000);
   try {
+    _upd.checkedAt = Date.now();
     const r = await fetch('https://api.github.com/repos/' + UPDATE_REPO + '/releases/latest', {
       signal: ac.signal,
       headers: { 'User-Agent': 'html-FileNest', Accept: 'application/vnd.github+json' }
@@ -5632,32 +5587,17 @@ async function checkViaGitHub() {
       _upd.state = 'available';
       _upd.assetName = asset.name; _upd.assetSize = asset.size || 0;
       _upd.assetUrl = asset.browser_download_url;
-      _upd.mirrorUrls = updMirrorPrefixes().map(m => m + _upd.assetUrl);
       _upd.error = '';
-      log('update: ' + SERVICE_VER + ' -> ' + ver + ' available (github api)');
+      log('update: ' + SERVICE_VER + ' -> ' + ver + ' available');
     } else {
       _upd.state = 'idle';
     }
-  } finally {
-    clearTimeout(to);
-  }
-}
-async function checkForUpdate(manual) {
-  if (_upd.state === 'downloading' || _upd.state === 'installing' || _upd.state === 'ready') return;
-  _upd.checkedAt = Date.now();
-  // 优先官网清单（镜像源），失败静默降级到 GitHub API，再失败整体静默降级
-  try {
-    await checkViaManifest();
-    return;
-  } catch (e) {
-    log('update: manifest unavailable, fallback to GitHub API (' + String((e && e.message) || e) + ')');
-  }
-  try {
-    await checkViaGitHub();
   } catch (e) {
     // 静默降级：网络不通 / GitHub 限流不影响主功能；手动检查才透出错误
     _upd.error = manual ? String((e && e.message) || e) : '';
     if (_upd.state !== 'available') _upd.state = 'idle';
+  } finally {
+    clearTimeout(to);
   }
 }
 function sweepStaleUpdateDirs() {
@@ -5727,40 +5667,25 @@ async function updateDownload() {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, _upd.assetName);
   try {
-    const urls = [_upd.assetUrl].concat(_upd.mirrorUrls || []);
-    let got = false, lastErr = null;
-    for (const u of urls) {
-      try {
-        _upd.dlBytes = 0;
-        const ac = new AbortController();
-        const to = setTimeout(() => ac.abort(), 10 * 60 * 1000);
-        const r = await fetch(u, { signal: ac.signal, headers: { 'User-Agent': 'html-FileNest' } });
-        if (!r.ok) throw new Error('download HTTP ' + r.status + ' @ ' + u);
-        const fd = fs.openSync(file, 'w');
-        const hash = crypto.createHash('sha256');
-        const reader = r.body.getReader();
-        while (true) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          const buf = Buffer.from(chunk.value);
-          fs.writeSync(fd, buf);
-          hash.update(buf);
-          _upd.dlBytes += buf.length;
-        }
-        fs.closeSync(fd);
-        clearTimeout(to);
-        _upd.dlSha256 = hash.digest('hex');
-        _upd.dlPath = file;
-        got = true;
-        log('update: downloaded from ' + u);
-        break;
-      } catch (e) {
-        lastErr = e;
-        log('update: candidate failed ' + String((e && e.message) || e));
-        try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (e2) {}
-      }
+    const ac = new AbortController();
+    const to = setTimeout(() => ac.abort(), 15 * 60 * 1000);
+    const r = await fetch(_upd.assetUrl, { signal: ac.signal, headers: { 'User-Agent': 'html-FileNest' } });
+    if (!r.ok) throw new Error('download HTTP ' + r.status);
+    const fd = fs.openSync(file, 'w');
+    const hash = crypto.createHash('sha256');
+    const reader = r.body.getReader();
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const buf = Buffer.from(chunk.value);
+      fs.writeSync(fd, buf);
+      hash.update(buf);
+      _upd.dlBytes += buf.length;
     }
-    if (!got) throw lastErr || new Error('all download candidates failed');
+    fs.closeSync(fd);
+    clearTimeout(to);
+    _upd.dlPath = file;
+    _upd.dlSha256 = hash.digest('hex');
     await verifyStaged(file);
     _upd.state = 'ready';
     log('update: staged & verified ' + file);
