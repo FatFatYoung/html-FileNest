@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "html-FileNest",
+  "version": "2.6.0.0",
+  "pub_date": "2026-12-05",
+  "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after\n  explicit confirmation the update is downloaded, verified (SHA-256 when published,\n  plus size/PE/version metadata) and installed in place via the new build's own\n  installer, with automatic rollback if the health check fails. User config,\n  certificates and the index database are preserved across updates. Updates are\n  never installed silently and are only available to host-local clients.",
+  "downloads": [
+    {
+      "os": "windows",
+      "arch": "x64",
+      "url": "https://github.com/FatFatYoung/html-FileNest/releases/download/v2.6.0.0/html-FileNest-2.6.0.0-x64.exe",
+      "mirrors": [],
+      "sha256": "3bbe554c2b42a1b4e0539913ca38bdbcc56925d5bc95856746d416f4f93f651e",
+      "size": 149827072
+    }
+  ]
+}

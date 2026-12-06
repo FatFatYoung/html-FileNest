@@ -1,0 +1,62 @@
+[
+  {
+    "version": "2.6.0.0",
+    "date": "2026-12-05",
+    "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after\n  explicit confirmation the update is downloaded, verified (SHA-256 when published,\n  plus size/PE/version metadata) and installed in place via the new build's own\n  installer, with automatic rollback if the health check fails. User config,\n  certificates and the index database are preserved across updates. Updates are\n  never installed silently and are only available to host-local clients."
+  },
+  {
+    "version": "2.5.0.0",
+    "date": "2026-12-05",
+    "notes": "## New features\n- **Share for files (single-machine)**: right-click one or more files -> \"Share\" copies them to the clipboard as a file drop and shows a centered hint that the files are ready - press Ctrl+V in the chat window to share. Folders are never shareable and a mixed file/folder selection shows no entry. Available only to host-local clients (hidden in the UI and rejected with 403 for LAN peers). API: `POST /api/share-copy`.\n\n## Improvements\n- **Operation feedback moved to a centered overlay toast** (previously small status-bar text): every operation result now appears as a large centered overlay on the main view with fade-in/out, green/red ring by result; the status bar now shows item counts only."
+  },
+  {
+    "version": "2.4.1.0",
+    "date": "2026-11-24",
+    "notes": "## Changes\n- Fix: system-open actions (\"Open with system app\", \"Reveal in Explorer\") are now hidden and disabled when the page is opened from another machine under LAN mode - they only have an effect on the host"
+  },
+  {
+    "version": "2.4.0.0",
+    "date": "2026-11-24",
+    "notes": "## v2.4.0.0\n\n### New features\n- **Browse button on path dialogs**: the Go-to, Copy-to and Move-to dialogs (single and batch) now have a Browse button that opens a server-side folder picker with root shortcuts, up-level navigation and \"choose this folder\". The picker lists folders through the same access-controlled API as the main view, so the picked path is always a server-side path (correct under LAN mode) and blacklisted or out-of-roots paths are never shown."
+  },
+  {
+    "version": "2.3.0.0",
+    "date": "2026-11-23",
+    "notes": "## v2.3.0.0\n\n### Added\n- New `lan_mode` boolean in `config.json` (default `false`). `true` binds 0.0.0.0 (LAN-accessible), `false` binds 127.0.0.1 (loopback only). Host-header gate unchanged: local machine names and NIC IPs pass, forged Host values are still rejected.\n\n### Changed\n- Installing or upgrading now backs the current `config.json` up to `config.json.bak` and **merge-upgrades** it: keys missing in the user's config are inserted with defaults; existing values are always preserved (nested objects deep-merged). Previously the installer wrote a fresh default config over the user's file.\n- `index.html` is no longer backed up on install."
+  },
+  {
+    "version": "2.2.2.2",
+    "date": "2026-11-21",
+    "notes": "## v2.2.2.2\n\n### Security\n- Embedded Ghostscript extraction now validates every archive entry name before writing anything (all-or-nothing): names with parent-directory segments (`..`) or drive prefixes are rejected and abort the extraction entirely. Hardening only — the bundled payload is built from source in this repository; this guards against a tampered build payload.\n\n### Notes\n- Security hardening release on top of v2.2.2.1; no other functional changes.\n- Ghostscript remains a separate AGPL-3.0 program distributed by aggregation — see THIRD-PARTY-NOTICES.txt section 9; replaceable or disableable via FIN_GS_PATH=off."
+  },
+  {
+    "version": "2.2.2.1",
+    "date": "2026-11-20",
+    "notes": "## html-FileNest 2.2.2.1\n\n### Improvements\n- **Sharp, transparent file-type icons**: shortcut icons now inherit the Explorer icon at full jumbo resolution (256px transparent PNG) instead of a small bitmap — crisp at grid size and on high-DPI screens, with properly transparent backgrounds. The \"New\" menu type icons now show the real Explorer icon as well (previously blank on some systems), also with transparent backgrounds; icon tiles no longer sit on a gray plate.\n- **EPS files now preview and thumbnail like AI files**: `.eps` files extract whatever preview the file carries — a DOS EPS TIFF preview, a PDF-compatible segment, an embedded JPEG, an EPSI ASCII preview (the classic `%%BeginPreview` block), or an embedded Photoshop resource block (`%BeginPhotoshop`) — for both list thumbnails and the preview pane.\n- **Thumbnails for vector-only PDF-compatible AI/EPS**: when a `.ai`/`.eps` file carries no embedded preview but is PDF-compatible (pure vector artwork), the list thumbnail is now a real rendered first page (via the Windows built-in PDF renderer — no third-party dependency) instead of a default icon.\n- **Real rendering for legacy PostScript EPS/AI**: pure PostScript artwork (`%"
+  },
+  {
+    "version": "2.2.2.0",
+    "date": "2026-11-19",
+    "notes": "## Security\n- Windows device namespace paths (`\\\\.\\` and `\\\\?\\`) are now rejected at the path gate — raw device access such as `\\\\.\\PhysicalDrive0` through the file APIs is impossible.\n- DOS reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9, including forms like `CON.txt`) are rejected in every path and file-name operation, and skipped inside archive extraction — writes to such names would silently land on system devices instead of files.\n- Browser-active content (HTML / XHTML / JS / MJS / XML / MHT) served by `GET /api/raw` and `GET /api/archive-extract` is now forced to download instead of rendering inside the app's origin (in-app previews are unaffected — they read content as text). SVG keeps inline rendering for image previews but is now served with a `Content-Security-Policy: sandbox` header, so opening it directly can no longer run scripts.\n- Archive extraction (`rar` / `7z` / `bz2` / `xz`) no longer merges symbolic links out of the temporary extraction folder — a crafted archive cannot smuggle file contents out through a link."
+  },
+  {
+    "version": "2.2.1.0",
+    "date": "2026-11-18",
+    "notes": "**v2.2.1.0**\n\n  **New features**\n  - **Instant folder opening on slow storage (two-phase loading)**: a folder now opens immediately showing names and icons while file sizes and modification times stream in right behind them — a 10 000-entry folder on a slow NAS opens in about a second instead of 20+ seconds. Directories already covered by the SQLite index still open instantly with full details.\n  - **Clean upgrade, nothing lost**: running a newer installer now removes the previous version automatically (running service, scheduled task, program files) and installs fresh — everything that belongs to the user is inherited untouched: `config.json`, favorites, the recycle bin, the HTTPS certificate (no browser re-trust after upgrading), and the `file-index.db` SQLite index (carried over, never rebuilt).\n  - **Shortcut (`.lnk`) tracing**: double-clicking a shortcut opens its real target — folders enter the manager, files open by type, URLs jump in the browser. Chained shortcuts resolve hop by hop (up to 4 hops). Full target policy applies (roots, path blacklist, extension blacklist), so a shortcut can never bypass a blacklist; when `.lnk` is listed in `blockedExtensions` shortcuts are fu"
+  },
+  {
+    "version": "2.2.0.0",
+    "date": "2026-11-17",
+    "notes": "## New features\n- **SQLite metadata index - instant directory listings**: a background global scan builds a local index (`file-index.db` next to the config), and directory listings are answered straight from it - a 3000-entry folder now responds in ~20 ms instead of a multi-second disk walk. Freshness is maintained two ways: entering a folder runs an incremental disk calibration (`?fresh=1`) that updates the index in place, and every write operation (create / delete / rename / move / copy / upload / recycle restore / extract) synchronizes the index immediately - no stale \"ghost\" entries after page operations. A folder the index has not seen yet falls back to a real-time scan (never an empty screen), a damaged index degrades gracefully to scan mode, and the full-tree scan stops as soon as you enter a folder so browsing never waits on the indexer."
+  },
+  {
+    "version": "2.1.0.4",
+    "date": "2026-11-16",
+    "notes": "## New features\r\n- **File thumbnails in list icons (images / PSD / AI)**: new `GET /api/thumb` returns a low-resolution (64px-edge JPEG) thumbnail for image files, PSD/PSB and AI files, with SVG passthrough; files without an extractable thumbnail keep their type icon. Icons swap progressively as each thumbnail arrives (visible rows first, 3 concurrent requests) and never block directory loading. Thumbnails are generated in-process and cached under `cacheDir/thumbs`, keyed by mtime+size.\r\n- **Viewport-driven thumbnail loading**: only rows in the current viewport request thumbnails; scrolling away cancels in-flight loads and coming back resumes them — jumping deep into a 10k-entry folder loads the rows you see instead of crawling from the top.\r\n\r\n## License compliance\r\n- Third-party notices now include jimp 1.6.1 (with bundled jpeg-js / pngjs / tinycolor2)."
+  },
+  {
+    "version": "2.1.0.3",
+    "date": "2026-11-16",
+    "notes": "## New features\n- **New folder-open flow (\"enter first, read once, stream in\")**: opening a folder enters it immediately with a \"Loading\" state, reads the complete listing in one request pre-sorted by the user's chosen sort order (sorted at the source), then streams the files into the page in batches. The UI no longer uses the two-phase `fast=1` + `stat-batch` backfill - one request per folder open instead of one plus a series of backfill calls. (`GET /api/ls?fast=1` and `POST /api/stat-batch` remain available for API consumers.)\n- `GET /api/ls` accepts `sort=<key>` (name / size / mtime / type) and `asc=0/1` to return the listing in the requested order - folders always first, name as tiebreaker, same semantics as the UI sort. `sort=size/mtime` implies a full stat read even with `fast=1`, so the order is always exact.\n\n## Improvements\n- Dead network shares no longer stall the server: an unreachable UNC host is rejected instantly for 5 minutes after its first slow failure instead of repeatedly blocking the fs thread pool, and network share enumeration now has a 15-second timeout, negative caching and startup warm-up - a dead SMB mapping can no longer drag the drives page.\n\n## Fixes\n-"
+  }
+]
