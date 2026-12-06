@@ -3,7 +3,7 @@
   "name": "html-FileNest",
   "version": "2.6.0.0",
   "pub_date": "2026-12-05",
-  "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after\n  explicit confirmation the update is downloaded, verified (SHA-256 when published,\n  plus size/PE/version metadata) and installed in place via the new build's own\n  installer, with automatic rollback if the health check fails. User config,\n  certificates and the index database are preserved across updates. Updates are\n  never installed silently and are only available to host-local clients.",
+  "notes": "**New features**\n- **Auto update**: silent GitHub release check with an in-app update banner; after explicit confirmation the update is downloaded, verified (SHA-256 when published, plus size/PE/version metadata) and installed in place via the new build's own installer, with automatic rollback if the health check fails. User config, certificates and the index database are preserved across updates. Updates are never installed silently and are only available to host-local clients.",
   "downloads": [
     {
       "os": "windows",
