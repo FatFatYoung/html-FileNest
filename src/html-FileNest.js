@@ -5580,8 +5580,10 @@ async function checkForUpdate(manual) {
     asset = asset || fallback;
     _upd.latest = ver;
     _upd.notes = String(j.body || '').slice(0, 2000);
+    // 校验值取 GitHub API 的 asset.digest（页面 sha256 标签同源，不可被正文篡改）> 正文哈希行 > .sha256 附件兜底
+    const dg = String((asset && asset.digest) || '').match(/^sha256:([a-fA-F0-9]{64})$/);
     const bm = String(j.body || '').match(/sha256[:=]\s*([a-f0-9]{64})/i);
-    _upd.sha256 = bm ? bm[1].toLowerCase() : '';
+    _upd.sha256 = (dg ? dg[1].toLowerCase() : '') || (bm ? bm[1].toLowerCase() : '');
     const skipped = (loadUpdateMeta().skipped || []).map(String);
     if (compareVer(ver, SERVICE_VER) > 0 && skipped.indexOf(ver) < 0 && asset) {
       _upd.state = 'available';
