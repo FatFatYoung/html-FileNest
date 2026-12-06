@@ -324,7 +324,7 @@ html-FileNest/
   - **Auto update**: the service silently checks GitHub Releases (30s after startup, then every 4 hours) and shows a banner when a newer version is available. After explicit user confirmation the update is downloaded, verified (SHA-256 when published by the release, plus size/PE/version metadata), and installed in place via the new build's own installer; if the post-restart health check fails it rolls back to the previous version automatically. User config, certificates and the index database are preserved across updates. Updates never install themselves silently and are only available to host-local clients.
 
   **Rebuild (same day, in-place)**
-  - Download verification now takes the SHA-256 from GitHub's asset digest (the `sha256…` label next to the attachment); the `.sha256` attachment is kept as a fallback only.
+  - Download verification now takes the SHA-256 from GitHub's asset digest (the `sha256…` label next to the attachment) — the single verification source; no `.sha256` sidecar file is published.
 
   **v2.5.0.0**
 
