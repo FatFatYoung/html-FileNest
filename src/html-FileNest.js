@@ -68,6 +68,7 @@ const DEFAULT_CONFIG = {
   },
   allowedExtensions: [],
   blockExecutables: true,
+  ioConcurrency: 4,   // I/O 并发池上限（2026-12-15）：HDD 默认 4~8 防随机寻道退化，SSD 可调 8~16
   blockedExtensions: [
     '.exe', '.bat', '.cmd', '.com', '.scr', '.ps1', '.vbs', '.vbe',
     '.js', '.jse', '.wsf', '.wsh', '.msi', '.cpl', '.hta', '.pif',
@@ -134,6 +135,7 @@ function normalizeConfig(cfg) {
   c.mode = c.mode || 'whitelist';
   c.allowedExtensions = Array.isArray(c.allowedExtensions) ? c.allowedExtensions : [];
   c.blockExecutables = c.blockExecutables !== false;
+  c.ioConcurrency = Math.max(1, Math.min(Number(c.ioConcurrency) || DEFAULT_CONFIG.ioConcurrency, 32));
   c.blockedExtensions = Array.isArray(c.blockedExtensions)
     ? c.blockedExtensions : DEFAULT_CONFIG.blockedExtensions;
   c.cacheDir = c.cacheDir || DEFAULT_CONFIG.cacheDir;
@@ -645,6 +647,7 @@ function runServer() {
   setTimeout(() => cleanupCache(false).catch(() => {}), 5000);
   // 后台全局扫描建索引库（2026-11-17）：延时 3s 让服务先就绪；低速低优先级，
   // 页面进入任一非盘符/非根主机目录即永久停止（stopGlobalScan）
+  recoverDirtyDirs();   // 2026-12-15：启动恢复——崩溃窗口内未 flush 的写先失效兜底
   setTimeout(() => { startGlobalScan(cfg).catch(() => {}); }, 3000);
   // 临时文件兜底清扫（#11/#12）：启动后延时首扫，此后每 6h
   setTimeout(() => { try { sweepStaleTemp(); } catch (_) {} }, 7000);
@@ -838,6 +841,8 @@ async function handleApi(req, res, p, q, cfg) {
       if (p === '/api/recycle-restore-all') return await recycleRestoreAllOp(res, cfg);
       if (p === '/api/recycle-purge')     return await recyclePurgeOp(res, data, cfg);
       if (p === '/api/recycle-empty')     return await recycleEmptyOp(res, data, cfg);
+      if (p === '/api/jobs/query')  { const j = _jobs.get(data.id); return sendJson(res, j ? 200 : 404, j ? { ok: true, job: jobPublic(j) } : { ok: false, error: 'job not found' }); }
+      if (p === '/api/jobs/cancel') { const ok = jobCancel(data.id); return sendJson(res, ok ? 200 : 404, { ok }); }
       if (p === '/api/mv')     return await mvOp(res, data, cfg);
       if (p === '/api/cp')     return await cpOp(res, data, cfg);
       if (p === '/api/write')  return await writeFileOp(res, data, cfg);
@@ -853,6 +858,72 @@ async function handleApi(req, res, p, q, cfg) {
   } catch (e) {
     if (!res.headersSent) sendJson(res, e && e.status || 400, { ok: false, error: String(e.message || e) });
     else { try { res.end(); } catch (_) {} }
+  }
+}
+
+// —— 作业队列（2026-12-15 性能改造）：重操作（复制/移动/真删/清空/解压）立即受理返回
+// 202+jobId，后台状态机 queued→running→completed/failed/cancelled/partial；
+// 查询 POST /api/jobs/query {id}，取消 POST /api/jobs/cancel {id}；idempotencyKey 幂等防重试
+// 重复执行；背压排队上限 100 拒绝超额；执行前 realpath 复核（TOCTOU 防护）；审计记 jobId。
+const _jobs = new Map();       // jobId -> job
+const _idemKeys = new Map();   // idempotencyKey -> jobId
+const JOB_QUEUE_MAX = 100;
+let _jobSeq = 0;
+function createJob(type, idempotencyKey) {
+  if (idempotencyKey && _idemKeys.has(idempotencyKey)) return _jobs.get(_idemKeys.get(idempotencyKey));
+  // 背压只数活跃任务（终态保留期不算），防终态占满队列误拒新任务
+  let active = 0;
+  for (const j of _jobs.values()) if (j.state === 'queued' || j.state === 'running') active++;
+  if (active >= JOB_QUEUE_MAX) { const e = new Error('job queue full (max ' + JOB_QUEUE_MAX + ')'); e.status = 429; throw e; }
+  const id = 'job_' + (++_jobSeq) + '_' + Date.now().toString(36);
+  const job = { id, type, state: 'queued', progress: 0, failList: [], createdAt: Date.now(), idempotencyKey: idempotencyKey || null, abortSig: { cancelled: false }, done: null };
+  _jobs.set(id, job);
+  if (idempotencyKey) _idemKeys.set(idempotencyKey, id);
+  job.done = new Promise(r => { job._resolve = r; });
+  return job;
+}
+function jobPublic(j) {
+  return { id: j.id, type: j.type, state: j.state, progress: j.progress, failList: j.failList, createdAt: j.createdAt };
+}
+function jobCancel(id) {
+  const j = _jobs.get(id);
+  if (!j) return false;
+  j.abortSig.cancelled = true;
+  if (j.state === 'queued') { j.state = 'cancelled'; j._resolve && j._resolve(); }
+  return true;
+}
+async function jobRun(job, fn) {
+  job.state = 'running';
+  try {
+    await fn(job);
+    job.state = job.failList.length ? 'partial' : 'completed';
+    job.progress = 1;
+  } catch (e) {
+    if (e && e.status === 499) job.state = 'cancelled';
+    else { job.state = 'failed'; job.failList.push({ error: String(e && e.message || e) }); }
+  }
+  log('job ' + job.id + ' [' + job.type + '] -> ' + job.state + (job.failList.length ? ' fails=' + job.failList.length : ''));
+  // 终态保留 10 分钟供查询/幂等重放，到点再清（立即清会让调用方查不到终态，2026-12-15 冒烟修正）
+  setTimeout(() => { _jobs.delete(job.id); if (job.idempotencyKey) _idemKeys.delete(job.idempotencyKey); }, 10 * 60 * 1000);
+  job._resolve && job._resolve();
+}
+// 安全双阶段：入队时 resolveAllowedPath 已校验；执行前 realpath 复核防入队后路径被替换（TOCTOU）。
+// 目标可尚不存在（复制/移动新建）：沿父链找最深已存在祖先做 realpath 复核，尾段拼回（2026-12-15）。
+function jobSafePath(p, cfg) {
+  const norm = normalizeAbs(p);
+  let probe = norm, tail = '';
+  for (;;) {
+    try {
+      const real = normalizeAbs(fs.realpathSync.native(probe));
+      assertRealpathAllowed(real, cfg);
+      return tail ? path.win32.join(real, tail) : real;
+    } catch (e) {
+      if (e && e.status === 403) throw e;   // 复核拒绝不降级
+      const parent = path.win32.dirname(probe);
+      if (parent === probe || !parent) throw e;
+      tail = tail ? path.win32.join(path.win32.basename(probe), tail) : path.win32.basename(probe);
+      probe = parent;
+    }
   }
 }
 
@@ -1427,6 +1498,7 @@ function isRootLevel(dir) {
 function writeDirIndex(dir, items) {
   const db = indexDb();
   if (!db) return;
+  _dirtyDirs.delete(dir);   // 2026-12-15：扫描写库后清 overlay（以库为准）
   const now = Date.now();
   db.transaction(() => {
     db.query('DELETE FROM files WHERE parent = ?').run(dir);
@@ -1442,10 +1514,11 @@ function queryDirIndex(dir) {
   if (!db) return { scanned: false, items: [] };
   const d = db.query('SELECT path FROM dirs WHERE path = ?').get(dir);
   if (!d) return { scanned: false, items: [] };
+  watchDir(dir);   // 2026-12-15：增量扫描——访问过的目录挂 watch（LRU 上限 256）
   const rows = db.query('SELECT path,name,type,size,mtime,ext FROM files WHERE parent = ?').all(dir);
   return {
     scanned: true,
-    items: rows.map(r => ({ name: r.name, path: r.path, type: r.type, size: r.size, mtime: r.mtime, ext: r.ext }))
+    items: mergeOverlay(dir, rows.map(r => ({ name: r.name, path: r.path, type: r.type, size: r.size, mtime: r.mtime, ext: r.ext })))
   };
 }
 
@@ -1453,17 +1526,126 @@ function queryDirIndex(dir) {
 // 消除"写后读到旧数据"的幽灵窗口；目录级影响（删/改名/移动目录、解压、批量恢复）
 // 用 indexInvalidate 子树失效兜底（下次进入实时校准自愈）。任何异常只记日志，
 // 绝不影响写操作本身——库坏了写操作照样成功（实时扫描永远兜底）。
-function indexRowUpsert(parent, name, type, size, mtime) {
+// —— 索引写批处理 + 读己之写 overlay（2026-12-15 性能改造）：
+// 写操作先进内存 overlay（列表查询优先合并=读己之写一致），debounce 批量后台写库（小批量事务
+// 防大事务卡事件循环）；崩溃窗口（debounce 100ms 内）由 dirty_dirs 表启动失效兜底。
+const _dirtyDirs = new Map();   // dir -> { deleted:Set<name>, upserted:Map<name,row> }
+let _flushTimer = null;
+function markDirty(parent, name, rowOrDel) {
+  let d = _dirtyDirs.get(parent);
+  if (!d) { d = { deleted: new Set(), upserted: new Map() }; _dirtyDirs.set(parent, d); }
+  if (rowOrDel === null) { d.deleted.add(name); d.upserted.delete(name); }
+  else { d.upserted.set(name, rowOrDel); d.deleted.delete(name); }
+  persistDirtyDir(parent);
+  if (!_flushTimer) _flushTimer = setTimeout(flushIndexBatch, 100);
+}
+function persistDirtyDir(dir) {
   const db = indexDb(); if (!db) return;
   try {
-    const full = path.win32.join(parent, name);
-    db.query('INSERT OR REPLACE INTO files(path,parent,name,type,size,mtime,ext) VALUES(?,?,?,?,?,?,?)')
-      .run(full, parent, name, type, size || 0, mtime || 0, (path.win32.extname(name) || '').toLowerCase());
-  } catch (e) { log('index upsert skip: ' + (e && e.message || e)); }
+    db.query('CREATE TABLE IF NOT EXISTS dirty_dirs(path TEXT PRIMARY KEY COLLATE NOCASE);').run();
+    db.query('INSERT OR IGNORE INTO dirty_dirs(path) VALUES(?)').run(dir);
+  } catch (e) {}
+}
+function flushIndexBatch() {
+  _flushTimer = null;
+  const db = indexDb();
+  if (!db || !_dirtyDirs.size) return;
+  const batch = [..._dirtyDirs.entries()].slice(0, 50);   // 小批量事务防大事务卡事件循环
+  try {
+    db.transaction(() => {
+      for (const [dir, d] of batch) {
+        for (const name of d.deleted) db.query('DELETE FROM files WHERE parent = ? AND name = ?').run(dir, name);
+        const ins = db.query('INSERT OR REPLACE INTO files(path,parent,name,type,size,mtime,ext) VALUES(?,?,?,?,?,?,?)');
+        for (const r of d.upserted.values()) ins.run(r.path, dir, r.name, r.type, r.size || 0, r.mtime || 0, r.ext || '');
+        _dirtyDirs.delete(dir);
+        db.query('DELETE FROM dirty_dirs WHERE path = ?').run(dir);
+      }
+    })();
+  } catch (e) { log('index flush skip: ' + (e && e.message || e)); }
+  if (_dirtyDirs.size && !_flushTimer) _flushTimer = setTimeout(flushIndexBatch, 100);
+}
+// 读己之写：列表查询合并 overlay（脏目录的增删改覆盖库快照，API 返回后立即可见）
+function mergeOverlay(dir, items) {
+  const d = _dirtyDirs.get(dir);
+  if (!d) return items;
+  const map = new Map(items.map(it => [it.name, it]));
+  for (const name of d.deleted) map.delete(name);
+  for (const row of d.upserted.values()) map.set(row.name, row);
+  return [...map.values()];
+}
+// 启动恢复（2026-12-15）：崩溃窗口内可能有未 flush 的写，启动时按 dirty_dirs 表失效这些目录
+function recoverDirtyDirs() {
+  const db = indexDb(); if (!db) return;
+  try {
+    const rows = db.query('SELECT path FROM dirty_dirs').all();
+    for (const r of rows) indexInvalidate(r.path);
+    db.query('DELETE FROM dirty_dirs').run();
+    if (rows.length) log('index recovery: invalidated ' + rows.length + ' dirty dirs after restart');
+  } catch (e) {}
+}
+
+// —— 增量扫描（2026-12-15 性能改造）：fs.watch 目录事件 + debounce 批量 rescan 替代全量轮询；
+// watch 事件会丢/重复/合并，绝不当唯一真相源——保留低频对账（每 5 分钟局部 rescan）兜底慢性漂移；
+// 能力探测降级：watch 建不起来就静默放弃（全量扫描+实时校准永远兜底，绝不空屏）；
+// 非递归 per-dir watch（Windows/Bun 递归 watch 行为不一致），句柄上限 256 LRU 淘汰防 EMFILE。
+const _watchers = new Map();       // dir -> { watcher, lastUsed }
+const _rescanPending = new Set();
+let _rescanTimer = null;
+const WATCH_MAX = 256;
+function watchDir(dir) {
+  if (_watchers.has(dir)) { _watchers.get(dir).lastUsed = Date.now(); return; }
+  if (!indexDb()) return;
+  let w;
+  try { w = fs.watch(dir, { persistent: false }, () => markRescan(dir)); } catch (e) { return; }
+  _watchers.set(dir, { watcher: w, lastUsed: Date.now() });
+  if (_watchers.size > WATCH_MAX) {
+    let oldest = null;
+    for (const [d, ent] of _watchers) if (!oldest || ent.lastUsed < _watchers.get(oldest).lastUsed) oldest = d;
+    if (oldest) { try { _watchers.get(oldest).watcher.close(); } catch (e) {} _watchers.delete(oldest); }
+  }
+}
+function markRescan(dir) {
+  _rescanPending.add(dir);
+  if (!_rescanTimer) _rescanTimer = setTimeout(flushRescans, 500);   // debounce 合并事件风暴
+}
+async function flushRescans() {
+  _rescanTimer = null;
+  const dirs = [..._rescanPending];
+  _rescanPending.clear();
+  for (const dir of dirs) {
+    try {
+      const ents = await fs.promises.readdir(dir, { withFileTypes: true });
+      const items = [];
+      await withConcurrencyLimit(ents, 8, async (ent) => {
+        try {
+          const full = path.win32.join(dir, ent.name);
+          const st = await fs.promises.lstat(full);
+          items.push({
+            name: ent.name, path: full,
+            type: st.isDirectory() ? 'dir' : 'file',
+            size: st.size, mtime: st.mtimeMs,
+            ext: (path.win32.extname(ent.name) || '').toLowerCase()
+          });
+        } catch (e) {}
+      });
+      writeDirIndex(dir, items);   // 目录级全量替换（写库+清 overlay）
+    } catch (e) {}
+  }
+}
+// 低频对账：watch 丢事件的慢性漂移兜底（启动后 5 分钟起，每 5 分钟一轮局部 rescan）
+setInterval(() => { for (const dir of _watchers.keys()) markRescan(dir); }, 5 * 60 * 1000);
+function indexRowUpsert(parent, name, type, size, mtime) {
+  // 2026-12-15 改走 overlay（读己之写）+debounce 批写，不再同步写库
+  const full = path.win32.join(parent, name);
+  markDirty(parent, name, {
+    path: full, name, type, size: size || 0, mtime: mtime || 0,
+    ext: (path.win32.extname(name) || '').toLowerCase()
+  });
 }
 function indexInvalidate(full) {
   // 子树失效：清自己（含父目录里的行）与整个子树的"已扫过"标记和条目行；
   // substr 前缀匹配防 LIKE 通配符注入，COLLATE NOCASE 对齐路径大小写
+  _dirtyDirs.delete(String(full));   // 2026-12-15：失效目录同时清 overlay
   const db = indexDb(); if (!db) return;
   try {
     const pre = String(full) + '\\';
@@ -4559,6 +4741,7 @@ async function recycleMove(target, st) {
   } catch (e) {
     if (e && e.code === 'EXDEV') {
       await copyRecursive(target, binPath);
+      verifyCopyComplete(target, binPath);   // 2026-12-15：校验一致才删源
       await fs.promises.rm(target, { recursive: true, force: true });
     } else throw e;
   }
@@ -4573,6 +4756,15 @@ async function rmOp(res, data, cfg) {
   const st = await fs.promises.stat(target);
   if (data.purge) {
     // 彻底删除（回收站专用入口）
+    if (data.async) {
+      const job = createJob('rm-purge', data.idempotencyKey);
+      jobRun(job, async () => {
+        await jobSafePath(target, cfg);
+        await fs.promises.rm(target, { recursive: true, force: true });
+        indexInvalidate(target);
+      });
+      return sendJson(res, 202, { ok: true, jobId: job.id });
+    }
     await fs.promises.rm(target, { recursive: true, force: true });
     indexInvalidate(target);   // 库同步：子树清扫
     return sendJson(res, 200, { ok: true, purged: true });
@@ -4604,6 +4796,7 @@ async function recycleRestoreOne(info, cfg) {
   } catch (e) {
     if (e && e.code === 'EXDEV') {
       await copyRecursive(info.binPath, dest);
+      verifyCopyComplete(info.binPath, dest);   // 2026-12-15：校验一致才删源
       await fs.promises.rm(info.binPath, { recursive: true, force: true });
     } else throw e;
   }
@@ -4635,6 +4828,14 @@ async function recyclePurgeOp(res, data, cfg) {
   const list = await recycleMetaList();
   const info = list.find(x => x.id === data.id);
   if (!info) throw new Error('recycle item not found');
+  if (data.async) {
+    const job = createJob('recycle-purge', data.idempotencyKey);
+    jobRun(job, async () => {
+      await fs.promises.rm(info.binPath, { recursive: true, force: true });
+      await recycleSave(list.filter(x => x.id !== info.id));
+    });
+    return sendJson(res, 202, { ok: true, jobId: job.id });
+  }
   await fs.promises.rm(info.binPath, { recursive: true, force: true });
   await recycleSave(list.filter(x => x.id !== info.id));
   sendJson(res, 200, { ok: true });
@@ -4642,6 +4843,17 @@ async function recyclePurgeOp(res, data, cfg) {
 
 async function recycleEmptyOp(res, data, cfg) {
   const list = await recycleMetaList();
+  if (data.async) {
+    const job = createJob('recycle-empty', data.idempotencyKey);
+    jobRun(job, async () => {
+      for (const info of list) {
+        if (job.abortSig.cancelled) break;
+        try { await fs.promises.rm(info.binPath, { recursive: true, force: true }); } catch (e) { job.failList.push({ name: info.name, error: String(e && e.message || e) }); }
+      }
+      await recycleSave([]);
+    });
+    return sendJson(res, 202, { ok: true, jobId: job.id });
+  }
   for (const info of list) {
     try { await fs.promises.rm(info.binPath, { recursive: true, force: true }); } catch (e) {}
   }
@@ -4748,6 +4960,21 @@ async function addPathToZip(zip, src, rel) {
 
 // ============ 整包解压（解压到压缩包所在文件夹，已存在文件跳过，绝不覆盖） ============
 async function extractAllOp(res, data, cfg) {
+  if (data.async) {
+    // 2026-12-15：解压异步化——stub res 捕获内部 sendJson 出口，失败信息入 failList
+    const job = createJob('extract', data.idempotencyKey);
+    jobRun(job, async () => {
+      const norm = normalizeAbs(String(data.path || ''));
+      await jobSafePath(norm, cfg);
+      let captured = null;
+      const stubRes = { writeHead() {}, end(body) { captured = body; } };
+      await extractAllOp(stubRes, data, cfg);
+      if (captured) {
+        try { const r = JSON.parse(captured); if (!r.ok) job.failList.push(r); } catch (e) {}
+      }
+    });
+    return sendJson(res, 202, { ok: true, jobId: job.id });
+  }
   const src = resolveAllowedPath(data.path, cfg);
   const fmt = detectArchiveFormat(src);
   if (!fmt) throw new Error('not a supported archive');
@@ -4841,12 +5068,30 @@ async function mvOp(res, data, cfg) {
     const extCheck = checkExtension(dst, cfg);
     if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
   }
+  if (data.async) {
+    const job = createJob('mv', data.idempotencyKey);
+    jobRun(job, async () => {
+      await jobSafePath(src, cfg); await jobSafePath(dst, cfg);
+      try {
+        await fs.promises.rename(src, dst);
+      } catch (e) {
+        if (e && e.code === 'EXDEV') {
+          await copyRecursive(src, dst, cfg, job.abortSig);
+          verifyCopyComplete(src, dst);
+          await fs.promises.rm(src, { recursive: true, force: true });
+        } else throw e;
+      }
+      indexMove(src, dst);
+    });
+    return sendJson(res, 202, { ok: true, jobId: job.id });
+  }
   try {
     await fs.promises.rename(src, dst);
   } catch (e) {
     // 跨盘移动（EXDEV）rename 会失败，降级为 复制 + 删除
     if (e && e.code === 'EXDEV') {
       await copyRecursive(src, dst);
+      verifyCopyComplete(src, dst);   // 2026-12-15：校验一致才删源，防跨盘移动丢数据
       await fs.promises.rm(src, { recursive: true, force: true });
     } else {
       throw e;
@@ -4868,13 +5113,89 @@ async function cpOp(res, data, cfg) {
     const extCheck = checkExtension(dst, cfg);
     if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
   }
+  if (data.async) {
+    const job = createJob('cp', data.idempotencyKey);
+    jobRun(job, async () => {
+      await jobSafePath(src, cfg); await jobSafePath(dst, cfg);
+      await copyRecursive(src, dst, cfg, job.abortSig);
+      indexWrite(dst);
+    });
+    return sendJson(res, 202, { ok: true, jobId: job.id });
+  }
   await copyRecursive(src, dst);
   indexWrite(dst);   // 库同步
   sendJson(res, 200, { ok: true });
 }
 
-async function copyRecursive(src, dst) {
-  const st = await fs.promises.stat(src);
+// —— 有界并发池（2026-12-15 性能改造）：I/O 密集批量条目按上限并发，防 HDD 随机寻道退化
+// 与句柄耗尽；返回 [{item, error}] 错误清单（部分失败语义，调用方决定整体成败）。
+function withConcurrencyLimit(items, limit, fn) {
+  const lim = Math.max(1, Math.min(Number(limit) || 4, 32));
+  const errors = [];
+  let idx = 0, active = 0, settled = 0;
+  return new Promise((resolve) => {
+    if (!items.length) return resolve(errors);
+    const pump = () => {
+      while (active < lim && idx < items.length) {
+        const item = items[idx++];
+        active++;
+        Promise.resolve().then(() => fn(item))
+          .catch((e) => errors.push({ item, error: e }))
+          .finally(() => { active--; settled++; if (settled === items.length) resolve(errors); else pump(); });
+      }
+    };
+    pump();
+  });
+}
+
+// 执行前真实路径复核（2026-12-15）：后台/递归执行时入队路径可能已被替换为符号链接（TOCTOU），
+// 执行前再解析真实路径并复核 roots/deniedPaths，防重解析点逃出安全作用域。
+function assertRealpathAllowed(realPath, cfg) {
+  const norm = normalizeAbs(realPath);
+  if (isDenied(norm, cfg)) { const e = new Error('forbidden path: denied'); e.status = 403; throw e; }
+  for (const name of Object.keys(cfg.sources)) {
+    const src = cfg.sources[name];
+    if (src.type !== 'local') continue;
+    if (matchAnyRoot(norm, src.roots)) return;
+  }
+  const e = new Error('forbidden path (realpath recheck)');
+  e.status = 403;
+  throw e;
+}
+
+// 跨盘移动防丢数据（2026-12-15）：复制完成后校验（文件数+总字节一致）才删源；
+// 不一致则保留源并抛错（fail-closed，绝不先删源），目标记录为待清理。
+function verifyCopyComplete(src, dst) {
+  const count = (p) => {
+    let n = 0, bytes = 0;
+    const walk = (d) => {
+      for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+        const f = path.win32.join(d, ent.name);
+        if (ent.isSymbolicLink()) continue;
+        if (ent.isDirectory()) walk(f);
+        else { n++; try { bytes += fs.statSync(f).size; } catch (e) {} }
+      }
+    };
+    walk(p);
+    return { n, bytes };
+  };
+  const a = count(src), b = count(dst);
+  if (a.n !== b.n || a.bytes !== b.bytes) {
+    throw new Error(`copy verification failed: src(${a.n} files/${a.bytes}B) != dst(${b.n} files/${b.bytes}B), source kept`);
+  }
+}
+
+async function copyRecursive(src, dst, cfg, abortSig) {
+  if (abortSig && abortSig.cancelled) { const e = new Error('cancelled'); e.status = 499; throw e; }
+  cfg = cfg || getConfig();
+  const st = await fs.promises.lstat(src);
+  if (st.isSymbolicLink()) {
+    const real = await fs.promises.realpath(src).catch(() => '');
+    if (!real) throw new Error('broken symlink: ' + src);
+    assertRealpathAllowed(real, cfg);
+    await copyRecursive(real, dst, cfg, abortSig);
+    return;
+  }
   if (st.isDirectory()) {
     // 防止把目录复制进自身内部形成死循环
     const srcPrefix = path.win32.normalize(src).toLowerCase() + path.sep;
@@ -4883,11 +5204,21 @@ async function copyRecursive(src, dst) {
     }
     await fs.promises.mkdir(dst, { recursive: true });
     const ents = await fs.promises.readdir(src, { withFileTypes: true });
-    for (const ent of ents) {
-      await copyRecursive(path.win32.join(src, ent.name), path.win32.join(dst, ent.name));
+    const errs = await withConcurrencyLimit(ents, cfg.ioConcurrency, (ent) =>
+      copyRecursive(path.win32.join(src, ent.name), path.win32.join(dst, ent.name), cfg, abortSig));
+    if (errs.length) {
+      const e = new Error('copy partial failure: ' + errs.length + '/' + ents.length + ' items failed');
+      e.partial = true;
+      e.failures = errs.map(x => ({ name: x.item && x.item.name, error: String(x.error && x.error.message || x.error) }));
+      throw e;
     }
+    try { await fs.promises.utimes(dst, st.atime, st.mtime); } catch (e) {}
   } else if (st.isFile()) {
     await fs.promises.copyFile(src, dst);
+    try {
+      await fs.promises.utimes(dst, st.atime, st.mtime);
+      await fs.promises.chmod(dst, st.mode & 0o777);
+    } catch (e) {}
   }
 }
 
