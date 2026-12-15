@@ -817,6 +817,13 @@ async function handleApi(req, res, p, q, cfg) {
       if (p === '/api/shortcut-info') return await shortcutInfoOp(res, q, cfg);
       if (p === '/api/archive-list') return await archiveList(res, q, cfg);
       if (p === '/api/archive-extract') return await archiveExtract(req, res, q, cfg);
+      if (p === '/api/jobs') {
+        // 任务列表（轻量任务面板刷新恢复用）：?active=1 只看活跃
+        let list = [..._jobs.values()].map(jobPublic);
+        if (String(q.active || '') === '1') list = list.filter(x => x.state === 'queued' || x.state === 'running');
+        list.sort((a, b) => b.createdAt - a.createdAt);
+        return sendJson(res, 200, { ok: true, jobs: list });
+      }
       if (p === '/api/update-check') return updateCheckOp(req, res);
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
@@ -926,6 +933,51 @@ function jobSafePath(p, cfg) {
     }
   }
 }
+
+// —— 分级默认（2026-12-15 拍板）：小操作同步、重操作按规模阈值服务端强制异步，不依赖调用者自觉；
+// async:true 任何操作强制异步；async:false 仅小操作允许强制同步，超阈值强制转异步并带 note
+//（拒绝把超时风险放回 HTTP 线程）。异步响应 202+jobId+Location+Retry-After，同步 200 直接结果。
+const ASYNC_FILE_THRESHOLD = 50;   // 小操作上限：文件数 ≤50 的目录视为小目录（早停计数）
+function quickCount(root, cap) {
+  cap = cap || ASYNC_FILE_THRESHOLD;
+  let n = 0;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { continue; }
+    for (const ent of ents) {
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) stack.push(path.win32.join(dir, ent.name));
+      else if (++n > cap) return n;
+    }
+  }
+  return n;
+}
+function isCrossVolume(a, b) {
+  return path.win32.parse(a).root.toLowerCase() !== path.win32.parse(b).root.toLowerCase();
+}
+function decideAsync(opts) {
+  if (opts.data && opts.data.async === true) return { useAsync: true, note: null };
+  if (opts.data && opts.data.async === false) {
+    if (opts.heavy) return { useAsync: true, note: 'too large for sync; executed async' };
+    return { useAsync: false, note: null };
+  }
+  return { useAsync: !!(opts.heavy || opts.defaultAsync), note: null };
+}
+// 202 契约响应：jobId + Location（查询端点）+ Retry-After（轮询建议）
+function sendJob(res, job, note) {
+  const body = JSON.stringify({ ok: true, jobId: job.id, note: note || undefined });
+  res.writeHead(202, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Location': '/api/jobs/' + job.id,
+    'Retry-After': '1'
+  });
+  res.end(body);
+}
+// 真删进行中的回收站条目：还原/还原全部须避开（删除中被还原的竞态，2026-12-15）
+const _purgingBinPaths = new Set();
 
 // ---------- 辅助 ----------
 function readBody(req, limit = 10 * 1024 * 1024) {
@@ -4755,21 +4807,33 @@ async function rmOp(res, data, cfg) {
   const target = resolveAllowedPath(data.path, cfg);
   const st = await fs.promises.stat(target);
   if (data.purge) {
-    // 彻底删除（回收站专用入口）
-    if (data.async) {
+    // 彻底删除（回收站专用入口）——真删默认 202；async:false 仅小目标同步，大目标强制转异步
+    const mode = decideAsync({ heavy: st.isDirectory() && quickCount(target) > ASYNC_FILE_THRESHOLD, data, defaultAsync: true });
+    if (mode.useAsync) {
       const job = createJob('rm-purge', data.idempotencyKey);
       jobRun(job, async () => {
         await jobSafePath(target, cfg);
         await fs.promises.rm(target, { recursive: true, force: true });
         indexInvalidate(target);
       });
-      return sendJson(res, 202, { ok: true, jobId: job.id });
+      return sendJob(res, job, mode.note);
     }
     await fs.promises.rm(target, { recursive: true, force: true });
     indexInvalidate(target);   // 库同步：子树清扫
     return sendJson(res, 200, { ok: true, purged: true });
   }
   // 默认：移入回收站（可恢复），不再直接删除
+  // 分级：移回收站同盘 rename O(1) 同步；跨盘（EXDEV 复制+删源）默认 202
+  const mode = decideAsync({ heavy: isCrossVolume(target, RECYCLE_DIR), data, defaultAsync: false });
+  if (mode.useAsync) {
+    const job = createJob('rm-recycle', data.idempotencyKey);
+    jobRun(job, async () => {
+      await jobSafePath(target, cfg);
+      await recycleMove(target, st);
+      indexInvalidate(target);
+    });
+    return sendJob(res, job, mode.note);
+  }
   const id = await recycleMove(target, st);
   indexInvalidate(target);   // 库同步：子树清扫
   sendJson(res, 200, { ok: true, recycled: id });
@@ -4807,6 +4871,7 @@ async function recycleRestoreOp(res, data, cfg) {
   const list = await recycleMetaList();
   const info = list.find(x => x.id === data.id);
   if (!info) throw new Error('recycle item not found');
+  if (_purgingBinPaths.has(info.binPath)) return sendJson(res, 409, { ok: false, error: 'item is being deleted, cannot restore now' });   // 删除中被还原的竞态
   const dest = await recycleRestoreOne(info, cfg);
   indexWrite(dest);   // 库同步
   await recycleSave(list.filter(x => x.id !== info.id));
@@ -4818,6 +4883,7 @@ async function recycleRestoreAllOp(res, cfg) {
   const remain = [];
   let count = 0;
   for (const info of list) {
+    if (_purgingBinPaths.has(info.binPath)) { remain.push(info); continue; }   // 真删进行中跳过，不与之竞态
     try { const d = await recycleRestoreOne(info, cfg); indexWrite(d); count++; } catch (e) { remain.push(info); }
   }
   await recycleSave(remain);
@@ -4828,35 +4894,48 @@ async function recyclePurgeOp(res, data, cfg) {
   const list = await recycleMetaList();
   const info = list.find(x => x.id === data.id);
   if (!info) throw new Error('recycle item not found');
-  if (data.async) {
-    const job = createJob('recycle-purge', data.idempotencyKey);
-    jobRun(job, async () => {
+  // 真删默认 202；async:false 仅小条目同步。purge 期间标记 binPath：还原须避开（删除中被还原的竞态）
+  const mode = decideAsync({ heavy: info.isDir && quickCount(info.binPath) > ASYNC_FILE_THRESHOLD, data, defaultAsync: true });
+  const purgeOne = async () => {
+    _purgingBinPaths.add(info.binPath);
+    try {
       await fs.promises.rm(info.binPath, { recursive: true, force: true });
       await recycleSave(list.filter(x => x.id !== info.id));
-    });
-    return sendJson(res, 202, { ok: true, jobId: job.id });
+    } finally { _purgingBinPaths.delete(info.binPath); }
+  };
+  if (mode.useAsync) {
+    const job = createJob('recycle-purge', data.idempotencyKey);
+    jobRun(job, purgeOne);
+    return sendJob(res, job, mode.note);
   }
-  await fs.promises.rm(info.binPath, { recursive: true, force: true });
-  await recycleSave(list.filter(x => x.id !== info.id));
+  await purgeOne();
   sendJson(res, 200, { ok: true });
 }
 
 async function recycleEmptyOp(res, data, cfg) {
   const list = await recycleMetaList();
-  if (data.async) {
+  // 清空必重：默认 202；async:false 也强制转异步（大操作不许同步，note 提示）
+  const mode = decideAsync({ heavy: true, data, defaultAsync: true });
+  const emptyOne = async (job) => {
+    let remain = list;
+    for (const info of list) {
+      if (job && job.abortSig.cancelled) break;
+      _purgingBinPaths.add(info.binPath);
+      try {
+        await fs.promises.rm(info.binPath, { recursive: true, force: true });
+        remain = remain.filter(x => x.id !== info.id);
+        await recycleSave(remain);   // 逐条落 meta：中断不丢状态
+      } catch (e) {
+        if (job) job.failList.push({ name: info.name, error: String(e && e.message || e) });
+      } finally { _purgingBinPaths.delete(info.binPath); }
+    }
+  };
+  if (mode.useAsync) {
     const job = createJob('recycle-empty', data.idempotencyKey);
-    jobRun(job, async () => {
-      for (const info of list) {
-        if (job.abortSig.cancelled) break;
-        try { await fs.promises.rm(info.binPath, { recursive: true, force: true }); } catch (e) { job.failList.push({ name: info.name, error: String(e && e.message || e) }); }
-      }
-      await recycleSave([]);
-    });
-    return sendJson(res, 202, { ok: true, jobId: job.id });
+    jobRun(job, () => emptyOne(job));
+    return sendJob(res, job, mode.note);
   }
-  for (const info of list) {
-    try { await fs.promises.rm(info.binPath, { recursive: true, force: true }); } catch (e) {}
-  }
+  await emptyOne(null);
   await recycleSave([]);
   sendJson(res, 200, { ok: true, count: list.length });
 }
@@ -4960,7 +5039,9 @@ async function addPathToZip(zip, src, rel) {
 
 // ============ 整包解压（解压到压缩包所在文件夹，已存在文件跳过，绝不覆盖） ============
 async function extractAllOp(res, data, cfg) {
-  if (data.async) {
+  // 解压规模难预估：默认 202，async:false 也强制转异步（note 提示）
+  const mode = decideAsync({ heavy: true, data, defaultAsync: true });
+  if (mode.useAsync) {
     // 2026-12-15：解压异步化——stub res 捕获内部 sendJson 出口，失败信息入 failList
     const job = createJob('extract', data.idempotencyKey);
     jobRun(job, async () => {
@@ -4968,13 +5049,19 @@ async function extractAllOp(res, data, cfg) {
       await jobSafePath(norm, cfg);
       let captured = null;
       const stubRes = { writeHead() {}, end(body) { captured = body; } };
-      await extractAllOp(stubRes, data, cfg);
+      await extractAllImpl(stubRes, data, cfg);
       if (captured) {
         try { const r = JSON.parse(captured); if (!r.ok) job.failList.push(r); } catch (e) {}
       }
     });
-    return sendJson(res, 202, { ok: true, jobId: job.id });
+    return sendJob(res, job, mode.note);
   }
+  return extractAllImpl(res, data, cfg);
+}
+
+// 解压实现（2026-12-15）：与分发壳分离——壳内 job 体不得回调 op 自身（内层 decideAsync 会再判
+// 异步造成无限递归建 job 堵死事件循环），实现只认 res 出口，同步路径透传原 res。
+async function extractAllImpl(res, data, cfg) {
   const src = resolveAllowedPath(data.path, cfg);
   const fmt = detectArchiveFormat(src);
   if (!fmt) throw new Error('not a supported archive');
@@ -5068,7 +5155,9 @@ async function mvOp(res, data, cfg) {
     const extCheck = checkExtension(dst, cfg);
     if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
   }
-  if (data.async) {
+  // 分级：同盘 rename O(1) 同步快路径；跨盘（EXDEV 复制+删源）默认 202
+  const mode = decideAsync({ heavy: isCrossVolume(src, dst), data, defaultAsync: false });
+  if (mode.useAsync) {
     const job = createJob('mv', data.idempotencyKey);
     jobRun(job, async () => {
       await jobSafePath(src, cfg); await jobSafePath(dst, cfg);
@@ -5083,7 +5172,7 @@ async function mvOp(res, data, cfg) {
       }
       indexMove(src, dst);
     });
-    return sendJson(res, 202, { ok: true, jobId: job.id });
+    return sendJob(res, job, mode.note);
   }
   try {
     await fs.promises.rename(src, dst);
@@ -5113,14 +5202,16 @@ async function cpOp(res, data, cfg) {
     const extCheck = checkExtension(dst, cfg);
     if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
   }
-  if (data.async) {
+  // 分级：大/递归复制（跨盘或 >50 文件）默认 202，小复制同步快路径
+  const mode = decideAsync({ heavy: isCrossVolume(src, dst) || (st.isDirectory() && quickCount(src) > ASYNC_FILE_THRESHOLD), data, defaultAsync: false });
+  if (mode.useAsync) {
     const job = createJob('cp', data.idempotencyKey);
     jobRun(job, async () => {
       await jobSafePath(src, cfg); await jobSafePath(dst, cfg);
       await copyRecursive(src, dst, cfg, job.abortSig);
       indexWrite(dst);
     });
-    return sendJson(res, 202, { ok: true, jobId: job.id });
+    return sendJob(res, job, mode.note);
   }
   await copyRecursive(src, dst);
   indexWrite(dst);   // 库同步
@@ -5153,10 +5244,17 @@ function withConcurrencyLimit(items, limit, fn) {
 function assertRealpathAllowed(realPath, cfg) {
   const norm = normalizeAbs(realPath);
   if (isDenied(norm, cfg)) { const e = new Error('forbidden path: denied'); e.status = 403; throw e; }
+  // roots 同做长名展开再比（2026-12-15）：Windows 8.3 短名/连接点形态的 root 若不展开，
+  // realpath 后的长名与 root 字符串前缀失配会误拒合法路径（realpath recheck false-positive）
+  const expandRoot = r => {
+    const base = String(r).replace(/[*?]/g, '');
+    // .native 才展开 8.3 短名/连接点（与 jobSafePath 同款），普通 realpathSync 不展开
+    try { return normalizeAbs(fs.realpathSync.native(base)); } catch (e) { return normalizeAbs(base); }
+  };
   for (const name of Object.keys(cfg.sources)) {
     const src = cfg.sources[name];
     if (src.type !== 'local') continue;
-    if (matchAnyRoot(norm, src.roots)) return;
+    if (matchAnyRoot(norm, src.roots.map(expandRoot)) || matchAnyRoot(norm, src.roots)) return;
   }
   const e = new Error('forbidden path (realpath recheck)');
   e.status = 403;
@@ -5187,7 +5285,7 @@ function verifyCopyComplete(src, dst) {
 
 async function copyRecursive(src, dst, cfg, abortSig) {
   if (abortSig && abortSig.cancelled) { const e = new Error('cancelled'); e.status = 499; throw e; }
-  cfg = cfg || getConfig();
+  cfg = cfg || loadConfig();
   const st = await fs.promises.lstat(src);
   if (st.isSymbolicLink()) {
     const real = await fs.promises.realpath(src).catch(() => '');
