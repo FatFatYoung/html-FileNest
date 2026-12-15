@@ -3340,5 +3340,77 @@ body {
   }
 })();
 </script>
+<!-- 后台任务面板（2026-12-15）：轻量状态栏徽标+抽屉，3s 轮询 /api/jobs，刷新自动恢复 -->
+<style>
+#fn-job-badge { position: fixed; right: 18px; bottom: 18px; z-index: 9990; min-width: 34px; height: 34px; padding: 0 10px; border-radius: 17px; background: #2563eb; color: #fff; font: 600 13px/34px system-ui, sans-serif; text-align: center; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.25); display: none; user-select: none; }
+#fn-job-badge.fn-job-busy { background: #d97706; }
+#fn-job-drawer { position: fixed; right: 18px; bottom: 62px; z-index: 9991; width: 340px; max-height: 420px; background: #fff; color: #222; border: 1px solid #d0d4da; border-radius: 10px; box-shadow: 0 8px 28px rgba(0,0,0,.22); display: none; flex-direction: column; overflow: hidden; font: 13px/1.5 system-ui, sans-serif; }
+#fn-job-drawer .fn-job-head { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border-bottom: 1px solid #e5e7eb; font-weight: 600; }
+#fn-job-drawer .fn-job-head button { border: 0; background: none; font-size: 15px; cursor: pointer; color: #888; }
+#fn-job-list { overflow-y: auto; padding: 6px 0; }
+.fn-job-row { padding: 7px 12px; border-bottom: 1px solid #f1f3f5; }
+.fn-job-row:last-child { border-bottom: 0; }
+.fn-job-row .fn-job-t { display: flex; justify-content: space-between; gap: 8px; }
+.fn-job-row .fn-job-type { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fn-job-row .fn-job-act button { border: 1px solid #cbd5e1; background: #fff; border-radius: 5px; padding: 1px 8px; font-size: 12px; cursor: pointer; }
+.fn-job-bar { height: 5px; background: #eef1f4; border-radius: 3px; margin-top: 6px; overflow: hidden; }
+.fn-job-bar i { display: block; height: 100%; background: #2563eb; border-radius: 3px; }
+.fn-job-st { font-size: 12px; color: #667; margin-top: 3px; }
+.fn-job-st.fn-job-bad { color: #b91c1c; }
+.fn-job-empty { padding: 14px 12px; color: #999; text-align: center; }
+</style>
+<div id="fn-job-badge" title="后台任务">0</div>
+<div id="fn-job-drawer">
+  <div class="fn-job-head"><span>后台任务</span><button id="fn-job-close" title="关闭">&times;</button></div>
+  <div id="fn-job-list"><div class="fn-job-empty">暂无任务</div></div>
+</div>
+<script>
+(function () {
+  var badge = document.getElementById('fn-job-badge');
+  var drawer = document.getElementById('fn-job-drawer');
+  var listBox = document.getElementById('fn-job-list');
+  var ST = { queued: '排队中', running: '执行中', completed: '完成', partial: '部分失败', failed: '失败', cancelled: '已取消' };
+  var open = false, lastJobs = [];
+  badge.addEventListener('click', function () { open = !open; drawer.style.display = open ? 'flex' : 'none'; if (open) render(lastJobs); });
+  document.getElementById('fn-job-close').addEventListener('click', function () { open = false; drawer.style.display = 'none'; });
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function render(jobs) {
+    if (!jobs.length) { listBox.innerHTML = '<div class="fn-job-empty">暂无任务</div>'; return; }
+    var html = jobs.slice(0, 20).map(function (j) {
+      var active = j.state === 'queued' || j.state === 'running';
+      var pct = Math.round((j.progress || 0) * 100);
+      var bad = j.state === 'failed' || j.state === 'partial';
+      var fail = (j.failList && j.failList.length) ? '，失败 ' + j.failList.length + ' 项' : '';
+      return '<div class="fn-job-row"><div class="fn-job-t"><span class="fn-job-type">' + esc(j.type) + '</span><span class="fn-job-act">' +
+        (active ? '<button data-cancel="' + esc(j.id) + '">取消</button>' : '') + '</span></div>' +
+        '<div class="fn-job-bar"><i style="width:' + pct + '%"></i></div>' +
+        '<div class="fn-job-st' + (bad ? ' fn-job-bad' : '') + '">' + (ST[j.state] || j.state) + ' ' + pct + '%' + fail + '</div></div>';
+    }).join('');
+    listBox.innerHTML = html;
+    var btns = listBox.querySelectorAll('[data-cancel]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].addEventListener('click', function () {
+        fetch('/api/jobs/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: this.getAttribute('data-cancel') }) }).then(poll).catch(function () {});
+      });
+    }
+  }
+  function poll() {
+    fetch('/api/jobs').then(function (r) { return r.json(); }).then(function (j) {
+      var all = (j && j.jobs) || [], act = 0, recent = [];
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].state === 'queued' || all[i].state === 'running') act++;
+        if (recent.length < 20) recent.push(all[i]);
+      }
+      lastJobs = recent;
+      badge.textContent = act ? String(act) : '\u2699';
+      badge.className = act ? 'fn-job-busy' : '';
+      badge.style.display = (act || recent.length) ? '' : 'none';
+      if (open) render(lastJobs);
+    }).catch(function () {});
+  }
+  poll();
+  setInterval(poll, 3000);
+})();
+</script>
 </body>
 </html>
