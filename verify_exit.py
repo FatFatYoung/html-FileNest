@@ -55,6 +55,8 @@ if os.path.exists(cfp):
     cfg = json.load(open(cfp, encoding='utf-8'))
 http = (cfg.get('ports') or {}).get('http')
 chk('service_port_open', http and port_open(http), 'port=%s' % http)
+UNINST = os.path.join(SANDBOX, 'uninstall.exe')
+chk('uninstall_exe_present', os.path.exists(UNINST), UNINST)
 
 # ---- 发2：真实场景（带部署成功弹框）：弹框阻塞中进程不退，点掉弹框后窗口必须自动退出 ----
 p2 = subprocess.Popen([EXE], env=dict(os.environ, FIN_INSTALL_DIR=SANDBOX), creationflags=CREATE_NEW_CONSOLE)
@@ -74,17 +76,14 @@ while time.time() - t0 < 30 and p2.poll() is None:
     time.sleep(0.3)
 chk('exit_after_msgbox_close', p2.poll() is not None, 'exit_code=%s elapsed=%.1fs' % (p2.poll(), time.time() - t0))
 
-# ---- 卸载 + 收尾断言 ----
-p3 = subprocess.Popen([EXE, '--uninstall'], env=env, creationflags=CREATE_NEW_CONSOLE)
+# ---- 卸载（双击 uninstall.exe 一键卸载实证）+ 收尾断言 ----
+p3 = subprocess.Popen([UNINST], env=env, creationflags=CREATE_NEW_CONSOLE)
 t0 = time.time()
 while time.time() - t0 < 60:
-    if find_box('卸载完成') or p3.poll() is not None: break
+    if find_box('卸载完成'): break
     time.sleep(2)
 close_box('卸载完成')
-t0 = time.time()
-while time.time() - t0 < 30 and p3.poll() is None:
-    time.sleep(0.3)
-chk('uninstall_exit_30s', p3.poll() is not None, 'exit_code=%s elapsed=%.1fs' % (p3.poll(), time.time() - t0))
+chk('uninstall_via_stub', p3.poll() is not None, 'stub rc=%s（清理由 html-FileNest.exe --uninstall 子进程执行）' % p3.poll())
 # 计划任务应消失（名称按安装副本路径哈希，用 schtasks 全表扫 fn 前缀兜）
 r = subprocess.run(['schtasks', '/query', '/fo', 'csv'], capture_output=True, text=True, errors='replace')
 left = [l for l in (r.stdout or '').splitlines() if 'fn_v3_verify' in l or 'html-FileNest' in l.lower()]

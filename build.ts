@@ -38,6 +38,27 @@ JS_BUNDLED = JS_BUNDLED.replace(
   JSON.stringify(gsB64)
 );
 
+// 注入卸载器 uninstall.exe（csc 编译 C# stub）：install() 落盘 INSTALL_DIR\uninstall.exe，
+// 用户双击一键卸载（内部调 html-FileNest.exe --uninstall）。编译失败给空串，install 跳过落盘。
+let unB64 = '';
+try {
+  const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
+  const unOut = process.cwd() + '\\dist\\_uninstall_stub.exe';
+  const csSrc = process.cwd() + '\\vendor\\uninstall_stub.cs';
+  const rr = Bun.spawnSync([csc, '/nologo', '/target:winexe', '/out:' + unOut,
+    '/r:System.Windows.Forms.dll', csSrc]);
+  if (rr.exitCode !== 0) throw new Error(String(rr.stdout || '') + String(rr.stderr || ''));
+  unB64 = readFileSync(unOut).toString('base64');
+  unlinkSync(unOut);
+  console.log('Uninstall stub: ' + unB64.length + 'B(base64)');
+} catch (e) {
+  console.log('Uninstall stub 编译失败（产物不带 uninstall.exe）:', String(e));
+}
+JS_BUNDLED = JS_BUNDLED.replace(
+  '__EMBEDDED_UNINSTALL_EXE__',
+  JSON.stringify(unB64)
+);
+
 // 写临时文件编译
 const TMP = './src/_build_tmp.js';
 writeFileSync(TMP, JS_BUNDLED, 'utf8');
