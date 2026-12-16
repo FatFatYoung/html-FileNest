@@ -1532,16 +1532,31 @@ body {
     if (!items.length) return;
     showToast(label + tr('中… 共 {n} 项', { n: items.length }));
     var done = 0, fail = 0, idx = 0;
-    function next() {
-      if (idx >= items.length) {
-        showToast(fail ? (label + tr('完成：成功 {a} 项，失败 {b} 项', { a: done, b: fail })) : (label + tr('完成 {n} 项', { n: done })), fail ? 'error' : 'success');
-        clearSelection();
-        reload();
-        return;
-      }
-      fn(items[idx++]).then(function () { done++; next(); }).catch(function () { fail++; next(); });
+    // 2026-12-16 提速：原串行逐条（一条完成才发下条）改 3 路并发——条目间并行吞吐上去，
+    // 且并发上限低于浏览器同域连接数，导航 /api/ls 不会被批量请求饿死（操作中仍可进其他目录）。
+    var CONCURRENCY = 3, active = 0, finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      showToast(fail ? (label + tr('完成：成功 {a} 项，失败 {b} 项', { a: done, b: fail })) : (label + tr('完成 {n} 项', { n: done })), fail ? 'error' : 'success');
+      clearSelection();
+      reload();
     }
-    next();
+    function pump() {
+      while (active < CONCURRENCY && idx < items.length) {
+        active++;
+        (function (it) {
+          Promise.resolve().then(function () { return fn(it); })
+            .then(function () { done++; }, function () { fail++; })
+            .then(function () {
+              active--;
+              if (idx >= items.length && active === 0) finish();
+              else pump();
+            });
+        })(items[idx++]);
+      }
+    }
+    pump();
   }
   function deleteSelected() {
     var items = selectedItems();
