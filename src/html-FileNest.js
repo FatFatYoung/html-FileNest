@@ -6316,16 +6316,18 @@ function updateSkipOp(req, res, data) {
 
 // ============ 入口分发（放文件末尾，确保所有 let 初始化完成后再执行） ============
 const argv = process.argv.slice(2);
-if (argv.includes('--licenses'))       console.log(THIRD_PARTY_NOTICES);
+// 命令收尾显式 exit（2026-12-15）：部署/卸载/运维是一次性动作，跑完必须退出；
+// 残余子进程/弹框 handle 会拴住 Bun 事件循环，导致"装完窗口不自动退出"（客户实测），显式 exit 兜死
+if (argv.includes('--licenses'))       { console.log(THIRD_PARTY_NOTICES); process.exit(0); }
 else if (argv.includes('--serve'))     runServer();
-else if (argv.includes('--stop'))      doStop();
-else if (argv.includes('--restart'))   doRestart();
-else if (argv.includes('--uninstall')) doUninstall();
+else if (argv.includes('--stop'))      { doStop(); process.exit(0); }
+else if (argv.includes('--restart'))   { doRestart(); process.exit(0); }
+else if (argv.includes('--uninstall')) { doUninstall(); process.exit(0); }
 else if (argv.includes('--apply-update')) {
   let spec = null;
   try { spec = JSON.parse(argv[argv.indexOf('--apply-update') + 1]); } catch (e) {}
   if (!spec || !spec.staged) { console.error('bad --apply-update'); process.exit(2); }
-  applyUpdateMain(spec).catch(e => {
+  applyUpdateMain(spec).then(() => process.exit(0)).catch(e => {
     try {
       saveUpdateMeta(Object.assign(loadUpdateMeta(),
         { result: 'failed', to: spec.ver || '', error: String((e && e.message) || e), at: Date.now() }));
@@ -6333,7 +6335,7 @@ else if (argv.includes('--apply-update')) {
     process.exit(1);
   });
 }
-else                                   doAuto().catch(e => {
+else                                   doAuto().then(() => process.exit(0)).catch(e => {
   // FIN_SILENT=1（自动更新换手续）时错误框也会卡死静默安装，只记日志
   if (process.env.FIN_SILENT) log('deploy failed: ' + String((e && e.message) || e));
   else showMsg(APP_NAME + ' 部署失败', String(e && e.message || e), 'Error');
