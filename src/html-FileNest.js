@@ -306,7 +306,7 @@ async function doAuto() {
     '· HTTPS：https://' + (cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1') + ':' + cfg.ports.https + '/\n' +
     '· 配置：' + CONFIG_PATH + '\n\n' +
     '默认允许浏览全盘。若需限制范围，请编辑 config.json 的 sources.default.roots。\n\n' +
-    '卸载：html-FileNest.exe --uninstall',
+    '卸载：双击 uninstall.exe（或 html-FileNest.exe --uninstall）',
     'Information');
 }
 
@@ -339,6 +339,10 @@ async function install() {
       try { if (fs.existsSync(uiDst + '.bak')) fs.unlinkSync(uiDst + '.bak'); } catch (e) {}
     }
   }
+  // uninstall.exe：一键卸载入口落盘（双击=调 html-FileNest.exe --uninstall），升级时覆盖刷新
+  try {
+    if (UNINSTALL_EXE_B64) fs.writeFileSync(path.join(INSTALL_DIR, 'uninstall.exe'), Buffer.from(UNINSTALL_EXE_B64, 'base64'));
+  } catch (e) {}
   // config.json：缺失→写最新默认；已存在→先备份 config.json.bak，再以最新模板为底合并升级
   // （老配置已有值全部继承含嵌套对象，新键补默认值，模板已废弃的键原样保留不丢）
   if (!fs.existsSync(CONFIG_PATH)) {
@@ -750,6 +754,7 @@ const UI_HTML_DEPLOY = __EMBEDDED_UI_HTML__;
 
 // ★ 第三方开源许可全文（嵌入 exe，--licenses 可随时查看）
 const THIRD_PARTY_NOTICES = __EMBEDDED_NOTICES__;
+const UNINSTALL_EXE_B64 = __EMBEDDED_UNINSTALL_EXE__;   // uninstall.exe（base64）；build.ts 注入，install() 落盘供用户一键卸载
 
 // ★ Ghostscript 最小集 ZIP（base64，构建期注入）：首次渲染 EPS 时解包到 INSTALL_DIR\gs\
 const EMBEDDED_GS_ZIP_B64 = __EMBEDDED_GS_ZIP_B64__;
