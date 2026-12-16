@@ -255,6 +255,7 @@ async function uninstallProduct(name, knownDir) {
       "Where-Object { $_.ProcessId -ne " + selfPid + " -and $_.ExecutablePath -like " + psQ(INSTALL_DIR + '\\*') + " }).Count)"
     : "Write-Output (@(Get-Process -Name " + psQ(name) + " -ErrorAction SilentlyContinue | " +
       "Where-Object { $_.Id -ne " + selfPid + " }).Count)";
+  log('正在停止旧版服务…');
   try { runPS(killQ); } catch (e) {}
   for (let i = 0; i < 10; i++) {
     let alive = '';
@@ -262,14 +263,17 @@ async function uninstallProduct(name, knownDir) {
     if (!/[1-9]/.test(alive.trim())) break;
     await sleep(300);
   }
+  log('旧版服务已停止');
   // 2) 删计划任务（TASK_NAME；沙箱名与真实安装隔离）
   spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: 'ignore', windowsHide: true });
   spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: 'ignore', windowsHide: true });
+  log('旧版自启任务已移除');
   // 3) 清安装目录程序文件（逐候选；发现型候选的目录名必须等于产品名才删，防误删）
   //    不整目录盲删——盲删会把用户配置一锅端；被占用文件抛错时又半途而废留下残留
   const keep = ['config.json', 'config.json.bak', 'favorites.json', 'recycle_bin', 'recycle_meta.json', 'upload-journal.json',
     'index.html', 'filenest.pfx', 'filenest.cer',
     'file-index.db', 'file-index.db-wal', 'file-index.db-shm'];
+  log('正在清理旧版程序文件（用户配置/证书/索引库保留）…');
   for (const dir of candidates) {
     try {
       // 已知目录（knownDir/INSTALL_DIR）由调用方明确指定不做目录名校验；
@@ -300,6 +304,7 @@ async function doAuto() {
   // 只卸载 html-FileNest 程序文件，用户配置/证书/索引库一律保留（见 uninstallProduct 的 keep 白名单）
   await uninstallProduct('html-FileNest', INSTALL_DIR);
   await install();
+  log('安装完成');
   // FIN_SILENT=1（自动更新换手续传入）：跳过"部署成功"弹框，零手动
   if (!process.env.FIN_SILENT) showMsg(APP_NAME + ' 部署成功',
     '· 文件管理器：http://' + (cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1') + ':' + cfg.ports.http + '/\n' +
@@ -312,8 +317,12 @@ async function doAuto() {
 
 async function install() {
   if (!fs.existsSync(INSTALL_DIR)) fs.mkdirSync(INSTALL_DIR, { recursive: true });
+  log('安装目录已就绪：' + INSTALL_DIR);
   if (process.execPath.toLowerCase() !== EXE_PATH.toLowerCase()) {
     fs.copyFileSync(process.execPath, EXE_PATH);
+    log('程序已部署：' + EXE_PATH);
+  } else {
+    log('程序文件已就绪：' + EXE_PATH);
   }
   // 把独立 UI 页面 index.html 复制到 INSTALL_DIR（源：exe 旁 / 脚本旁 / cwd）
   {
@@ -334,19 +343,25 @@ async function install() {
         // UI 不做备份（2026-11-23 用户：安装时 index.html 无需备份，需备份的是 config.json）
         fs.writeFileSync(uiDst, uiNew, 'utf8');
         log('index.html 已部署到 ' + uiDst);
+      } else {
+        log('index.html 已是最新，无需更新');
       }
       // 旧备份机制遗留的 index.html.bak 顺手清掉
       try { if (fs.existsSync(uiDst + '.bak')) fs.unlinkSync(uiDst + '.bak'); } catch (e) {}
+    } else {
+      log('index.html 保持现有版本（从安装目录启动，保留用户修改）');
     }
   }
   // uninstall.exe：一键卸载入口落盘（双击=调 html-FileNest.exe --uninstall），升级时覆盖刷新
   try {
     if (UNINSTALL_EXE_B64) fs.writeFileSync(path.join(INSTALL_DIR, 'uninstall.exe'), Buffer.from(UNINSTALL_EXE_B64, 'base64'));
+    log('卸载入口已就绪：uninstall.exe');
   } catch (e) {}
   // config.json：缺失→写最新默认；已存在→先备份 config.json.bak，再以最新模板为底合并升级
   // （老配置已有值全部继承含嵌套对象，新键补默认值，模板已废弃的键原样保留不丢）
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
+    log('config.json 已创建（默认配置）');
   } else {
     let oldRaw = null;
     try { oldRaw = fs.readFileSync(CONFIG_PATH, 'utf8'); } catch (e) {}
@@ -376,19 +391,30 @@ async function install() {
   } catch (e) {
     if (!fs.existsSync(VBS_PATH)) fs.writeFileSync(VBS_PATH, vbsBody, 'ascii');
   }
-  if (!fs.existsSync(PFX_PATH)) makeCert();
+  log('启动脚本已就绪：start.vbs');
+  if (!fs.existsSync(PFX_PATH)) {
+    makeCert();
+    log('HTTPS 证书已生成');
+  } else {
+    log('HTTPS 证书已存在，跳过生成');
+  }
 
   spawnSync('schtasks', ['/create', '/tn', TASK_NAME,
     '/tr', 'wscript.exe "' + VBS_PATH + '"',
     '/sc', 'onlogon', '/rl', 'highest', '/f'],
     { stdio: 'ignore', windowsHide: true });
+  log('开机自启任务已注册');
 
+  log('服务启动中…');
   spawn('wscript.exe', [VBS_PATH],
     { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 
   const cfg = loadConfig();
   for (let i = 0; i < 50; i++) {
-    if (await portOpen(cfg.ports.http)) return;
+    if (await portOpen(cfg.ports.http)) {
+      log('服务已就绪：http://127.0.0.1:' + cfg.ports.http + '/');
+      return;
+    }
     await sleep(300);
   }
   throw new Error('服务启动超时');
