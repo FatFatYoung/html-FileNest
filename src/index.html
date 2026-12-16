@@ -948,8 +948,12 @@ body {
       $('picker-path').textContent = '';
       var list = $('picker-list');
       list.innerHTML = '<div style="padding:10px;opacity:.6">' + tr('加载中…') + '</div>';
+      // 选择器只列真实目录根："所有位置"（*）等虚拟根不是可浏览/可选目录（2026-12-16 修复"无法列出目录"）
+      var st = (start && String(start).charAt(0) !== '*') ? start : '';
       apiGet('/api/roots').then(function (r) {
-        var roots = (r && r.roots) || [];
+        var roots = ((r && r.roots) || []).filter(function (rt) {
+          return rt.path && String(rt.path).charAt(0) !== '*';
+        });
         var bar = $('picker-roots');
         bar.innerHTML = '';
         roots.forEach(function (rt) {
@@ -960,9 +964,9 @@ body {
           b.onclick = function () { pickerLoad(rt.path); };
           bar.appendChild(b);
         });
-        pickerLoad(start || (roots[0] && roots[0].path) || '');
+        pickerLoad(st || (roots[0] && roots[0].path) || '');
       }).catch(function () {
-        pickerLoad(start || '');
+        pickerLoad(st || '');
       });
     });
   }
@@ -1287,6 +1291,8 @@ body {
     var done = function (r) {
       state.favorites = r.favorites || [];
       updatePreviewFavBtn();
+      // 收藏页内取消/收藏：立即重建列表（state.items 是进页快照，不重建则需手动刷新才更新，2026-12-16 修复）
+      if (state.current && state.current.path === '*fav*') state.items = favItems();
       render();
     };
     if (isFav(item.path)) {
