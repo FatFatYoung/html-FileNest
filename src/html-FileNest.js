@@ -970,9 +970,9 @@ function decideAsync(opts) {
   }
   return { useAsync: !!(opts.heavy || opts.defaultAsync), note: null };
 }
-// 202 契约响应：jobId + Location（查询端点）+ Retry-After（轮询建议）
-function sendJob(res, job, note) {
-  const body = JSON.stringify({ ok: true, jobId: job.id, note: note || undefined });
+// 202 契约响应：jobId + Location（查询端点）+ Retry-After（轮询建议）；extra 附加业务字段（如计划项数 count）
+function sendJob(res, job, note, extra) {
+  const body = JSON.stringify(Object.assign({ ok: true, jobId: job.id, note: note || undefined }, extra || {}));
   res.writeHead(202, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
@@ -4798,7 +4798,7 @@ async function recycleMove(target, st) {
   } catch (e) {
     if (e && e.code === 'EXDEV') {
       await copyRecursive(target, binPath);
-      verifyCopyComplete(target, binPath);   // 2026-12-15：校验一致才删源
+      await verifyCopyComplete(target, binPath);   // 2026-12-15：校验一致才删源
       await fs.promises.rm(target, { recursive: true, force: true });
     } else throw e;
   }
@@ -4865,7 +4865,7 @@ async function recycleRestoreOne(info, cfg) {
   } catch (e) {
     if (e && e.code === 'EXDEV') {
       await copyRecursive(info.binPath, dest);
-      verifyCopyComplete(info.binPath, dest);   // 2026-12-15：校验一致才删源
+      await verifyCopyComplete(info.binPath, dest);   // 2026-12-15：校验一致才删源
       await fs.promises.rm(info.binPath, { recursive: true, force: true });
     } else throw e;
   }
@@ -4938,7 +4938,8 @@ async function recycleEmptyOp(res, data, cfg) {
   if (mode.useAsync) {
     const job = createJob('recycle-empty', data.idempotencyKey);
     jobRun(job, () => emptyOne(job));
-    return sendJob(res, job, mode.note);
+    // count=计划清空项数随 202 响应即回（前端 toast 计数用；此前响应无 count 显示 undefined 项）
+    return sendJob(res, job, mode.note, { count: list.length });
   }
   await emptyOne(null);
   await recycleSave([]);
@@ -5171,7 +5172,7 @@ async function mvOp(res, data, cfg) {
       } catch (e) {
         if (e && e.code === 'EXDEV') {
           await copyRecursive(src, dst, cfg, job.abortSig);
-          verifyCopyComplete(src, dst);
+          await verifyCopyComplete(src, dst);
           await fs.promises.rm(src, { recursive: true, force: true });
         } else throw e;
       }
@@ -5185,7 +5186,7 @@ async function mvOp(res, data, cfg) {
     // 跨盘移动（EXDEV）rename 会失败，降级为 复制 + 删除
     if (e && e.code === 'EXDEV') {
       await copyRecursive(src, dst);
-      verifyCopyComplete(src, dst);   // 2026-12-15：校验一致才删源，防跨盘移动丢数据
+      await verifyCopyComplete(src, dst);   // 2026-12-15：校验一致才删源，防跨盘移动丢数据
       await fs.promises.rm(src, { recursive: true, force: true });
     } else {
       throw e;
@@ -5268,21 +5269,25 @@ function assertRealpathAllowed(realPath, cfg) {
 
 // 跨盘移动防丢数据（2026-12-15）：复制完成后校验（文件数+总字节一致）才删源；
 // 不一致则保留源并抛错（fail-closed，绝不先删源），目标记录为待清理。
-function verifyCopyComplete(src, dst) {
-  const count = (p) => {
+// 2026-12-16 改异步：旧同步双树 readdirSync/statSync 遍历会阻塞 event loop（大目录校验期间
+// 所有 /api/ls 排队=前端"操作中无法进入其他目录"），现全 promises 让出主线程。
+async function verifyCopyComplete(src, dst) {
+  const count = async (p) => {
     let n = 0, bytes = 0;
-    const walk = (d) => {
-      for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+    const walk = async (d) => {
+      let ents;
+      try { ents = await fs.promises.readdir(d, { withFileTypes: true }); } catch (e) { return; }
+      for (const ent of ents) {
         const f = path.win32.join(d, ent.name);
         if (ent.isSymbolicLink()) continue;
-        if (ent.isDirectory()) walk(f);
-        else { n++; try { bytes += fs.statSync(f).size; } catch (e) {} }
+        if (ent.isDirectory()) await walk(f);
+        else { n++; try { bytes += (await fs.promises.stat(f)).size; } catch (e) {} }
       }
     };
-    walk(p);
+    await walk(p);
     return { n, bytes };
   };
-  const a = count(src), b = count(dst);
+  const a = await count(src), b = await count(dst);
   if (a.n !== b.n || a.bytes !== b.bytes) {
     throw new Error(`copy verification failed: src(${a.n} files/${a.bytes}B) != dst(${b.n} files/${b.bytes}B), source kept`);
   }
