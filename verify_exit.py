@@ -24,12 +24,27 @@ def find_box(title_kw):
     hits = []
     def cb(h, _):
         try:
-            if win32gui.GetClassName(h) == '#32770' and title_kw in win32gui.GetWindowText(h):
+            cls = win32gui.GetClassName(h)
+            if (cls == '#32770' or cls.startswith('WindowsForms10')) and title_kw in win32gui.GetWindowText(h):
                 hits.append(h)
         except Exception:
             pass
     win32gui.EnumWindows(cb, None)
     return hits
+
+def click_child_btn(parent_hwnd, btn_text):
+    btns = []
+    def cb(bh, _):
+        try:
+            if win32gui.GetWindowText(bh) == btn_text:
+                btns.append(bh)
+        except Exception:
+            pass
+    win32gui.EnumChildWindows(parent_hwnd, cb, None)
+    if btns:
+        win32gui.PostMessage(btns[0], win32con.BM_CLICK, 0, 0)
+        return True
+    return False
 
 def close_box(title_kw):
     for h in find_box(title_kw):
@@ -58,11 +73,23 @@ chk('service_port_open', http and port_open(http), 'port=%s' % http)
 UNINST = os.path.join(SANDBOX, 'uninstall.exe')
 chk('uninstall_exe_present', os.path.exists(UNINST), UNINST)
 
-# ---- 发2：真实场景（带部署成功弹框）：弹框阻塞中进程不退，点掉弹框后窗口必须自动退出 ----
+# ---- 发2：真实场景（安装向导：语言窗→进度窗→部署成功弹框）----
 p2 = subprocess.Popen([EXE], env=dict(os.environ, FIN_INSTALL_DIR=SANDBOX), creationflags=CREATE_NEW_CONSOLE)
 # 弹框出现前进程应保持存活（spawnSync 阻塞语义）
 time.sleep(5)
 chk('msgbox_blocking_phase', p2.poll() is None, 'poll=%s（弹框阻塞中进程应存活）' % p2.poll())
+# 安装向导语言选择窗：等出现后点【中文】
+lang_clicked = False
+t0 = time.time()
+while time.time() - t0 < 30:
+    for h in find_box('html-FileNest Setup'):
+        if click_child_btn(h, '中文'):
+            lang_clicked = True
+            break
+    if lang_clicked:
+        break
+    time.sleep(1)
+chk('lang_window_click', lang_clicked, '语言窗【中文】按钮')
 boxes = []
 t0 = time.time()
 while time.time() - t0 < 60:

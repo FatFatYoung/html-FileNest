@@ -73,6 +73,7 @@ await Bun.build({
       publisher: "https://github.com/FatFatYoung",
       version: "2.7.0.0",
       copyright: "© 2026 FatFatYoung. All rights reserved.",
+      hideConsole: true,
     },
   },
 });

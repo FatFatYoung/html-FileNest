@@ -255,7 +255,7 @@ async function uninstallProduct(name, knownDir) {
       "Where-Object { $_.ProcessId -ne " + selfPid + " -and $_.ExecutablePath -like " + psQ(INSTALL_DIR + '\\*') + " }).Count)"
     : "Write-Output (@(Get-Process -Name " + psQ(name) + " -ErrorAction SilentlyContinue | " +
       "Where-Object { $_.Id -ne " + selfPid + " }).Count)";
-  log('正在停止旧版服务…');
+  log('正在停止旧版服务…', 'Stopping old service…');
   try { runPS(killQ); } catch (e) {}
   for (let i = 0; i < 10; i++) {
     let alive = '';
@@ -263,17 +263,17 @@ async function uninstallProduct(name, knownDir) {
     if (!/[1-9]/.test(alive.trim())) break;
     await sleep(300);
   }
-  log('旧版服务已停止');
+  log('旧版服务已停止', 'Old service stopped');
   // 2) 删计划任务（TASK_NAME；沙箱名与真实安装隔离）
   spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: 'ignore', windowsHide: true });
   spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: 'ignore', windowsHide: true });
-  log('旧版自启任务已移除');
+  log('旧版自启任务已移除', 'Old autostart task removed');
   // 3) 清安装目录程序文件（逐候选；发现型候选的目录名必须等于产品名才删，防误删）
   //    不整目录盲删——盲删会把用户配置一锅端；被占用文件抛错时又半途而废留下残留
   const keep = ['config.json', 'config.json.bak', 'favorites.json', 'recycle_bin', 'recycle_meta.json', 'upload-journal.json',
     'index.html', 'filenest.pfx', 'filenest.cer',
     'file-index.db', 'file-index.db-wal', 'file-index.db-shm'];
-  log('正在清理旧版程序文件（用户配置/证书/索引库保留）…');
+  log('正在清理旧版程序文件（用户配置/证书/索引库保留）…', 'Cleaning old program files (user config/certs/index kept)…');
   for (const dir of candidates) {
     try {
       // 已知目录（knownDir/INSTALL_DIR）由调用方明确指定不做目录名校验；
@@ -292,6 +292,107 @@ async function uninstallProduct(name, knownDir) {
   log(name + ' cleanup done');
 }
 
+// —— 安装向导 UI（2026-12-16）：语言选择窗 + 进度窗（PowerShell WinForms，既定设计风格）——
+// 语言窗阻塞返回 0=zh / 1=en / -1=用户取消；进度窗后台轮询步骤文件随安装推进刷新，DONE/FAIL 后自关
+function pickInstallLang() {
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form
+$f.Text = 'html-FileNest Setup'
+$f.Size = New-Object System.Drawing.Size(400,200)
+$f.StartPosition = 'CenterScreen'
+$f.FormBorderStyle = 'FixedDialog'
+$f.MaximizeBox = $false
+$f.MinimizeBox = $false
+$l = New-Object Windows.Forms.Label
+$l.Text = '请选择语言 / Select language'
+$l.Font = New-Object System.Drawing.Font('Microsoft YaHei', 11)
+$l.Location = New-Object System.Drawing.Point(95,25)
+$l.AutoSize = $true
+$b1 = New-Object Windows.Forms.Button
+$b1.Text = '中文'
+$b1.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+$b1.Size = New-Object System.Drawing.Size(110,36)
+$b1.Location = New-Object System.Drawing.Point(60,90)
+$b2 = New-Object Windows.Forms.Button
+$b2.Text = 'English'
+$b2.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+$b2.Size = New-Object System.Drawing.Size(110,36)
+$b2.Location = New-Object System.Drawing.Point(220,90)
+$b1.Add_Click({ $f.Tag = 'zh'; $f.Close() })
+$b2.Add_Click({ $f.Tag = 'en'; $f.Close() })
+$f.Controls.AddRange(@($l,$b1,$b2))
+$f.ShowDialog() | Out-Null
+Write-Output ([string]$f.Tag)
+`;
+  try {
+    const out = (runPS(ps).stdout || '').trim();
+    if (out === 'zh') return 0;
+    if (out === 'en') return 1;
+    return -1;
+  } catch (e) { return 0; }   // 语言窗异常不挡安装：默认中文继续
+}
+function startInstallProgressUi() {
+  const dir = process.env.TEMP || process.env.TMP || '.';
+  UI_STEP_FILE = path.join(dir, 'fn_inst_ui.txt');
+  try { fs.writeFileSync(UI_STEP_FILE, '', 'utf8'); } catch (e) {}
+  const title = UI_LANG === 1 ? 'html-FileNest Setup' : 'html-FileNest 安装向导';
+  const doneTxt = UI_LANG === 1 ? 'Setup completed' : '安装完成';
+  const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$stepFile = '${UI_STEP_FILE.replace(/'/g, "''")}'
+$steps = 16
+$f = New-Object Windows.Forms.Form
+$f.Text = '${title}'
+$f.Size = New-Object System.Drawing.Size(460,340)
+$f.StartPosition = 'CenterScreen'
+$f.FormBorderStyle = 'FixedDialog'
+$f.MaximizeBox = $false
+$bar = New-Object Windows.Forms.ProgressBar
+$bar.Location = New-Object System.Drawing.Point(20,20)
+$bar.Size = New-Object System.Drawing.Size(410,26)
+$bar.Maximum = $steps
+$cur = New-Object Windows.Forms.Label
+$cur.Location = New-Object System.Drawing.Point(20,58)
+$cur.Size = New-Object System.Drawing.Size(410,24)
+$cur.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
+$lb = New-Object Windows.Forms.ListBox
+$lb.Location = New-Object System.Drawing.Point(20,90)
+$lb.Size = New-Object System.Drawing.Size(410,200)
+$lb.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
+$f.Controls.AddRange(@($bar,$cur,$lb))
+$t = New-Object Windows.Forms.Timer
+$t.Interval = 400
+$t.Add_Tick({
+  if (Test-Path $stepFile) {
+    $lines = @(Get-Content $stepFile -ErrorAction SilentlyContinue)
+    if ($lines.Count -gt 0) {
+      $bar.Value = [Math]::Min($lines.Count, $steps)
+      $cur.Text = $lines[$lines.Count - 1]
+      if ($lb.Items.Count -ne $lines.Count) {
+        $lb.Items.Clear()
+        $lines | ForEach-Object { [void]$lb.Items.Add($_) }
+        $lb.SelectedIndex = $lb.Items.Count - 1
+      }
+      if ($lines[$lines.Count - 1] -match '^(DONE|FAIL)') {
+        $t.Stop()
+        if ($lines[$lines.Count - 1] -notmatch '^FAIL') { $cur.Text = '${doneTxt}'; $bar.Value = $steps }
+        Start-Sleep -Seconds 2
+        $f.Close()
+      }
+    }
+  }
+})
+$t.Start()
+$f.ShowDialog() | Out-Null
+`;
+  try {
+    spawn('powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
+      { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } catch (e) {}
+}
+
 async function doAuto() {
   const cfg = loadConfig();
   // 安装/升级=全新替换：先强卸载旧版再安装（2026-11-18 自特例版引入）。
@@ -301,28 +402,53 @@ async function doAuto() {
     elevateSelf(process.env.FIN_INSTALL_DIR ? ['--fin-install-dir', process.env.FIN_INSTALL_DIR] : []);
     return;
   }
-  // 只卸载 html-FileNest 程序文件，用户配置/证书/索引库一律保留（见 uninstallProduct 的 keep 白名单）
-  await uninstallProduct('html-FileNest', INSTALL_DIR);
-  await install();
-  log('安装完成');
+  // 安装向导 UI：语言选择 + 进度窗（FIN_SILENT=1 自动更新换手续传入时跳过，零弹窗）
+  if (!process.env.FIN_SILENT) {
+    UI_LANG = pickInstallLang();
+    if (UI_LANG < 0) return;   // 用户取消安装
+    startInstallProgressUi();
+  }
+  try {
+    // 只卸载 html-FileNest 程序文件，用户配置/证书/索引库一律保留（见 uninstallProduct 的 keep 白名单）
+    await uninstallProduct('html-FileNest', INSTALL_DIR);
+    await install();
+    log('安装完成', 'Setup completed');
+    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch (e) {} }
+  } catch (e) {
+    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: ' + (e && e.message || e) + '\n'); } catch (e2) {} }
+    throw e;
+  }
   // FIN_SILENT=1（自动更新换手续传入）：跳过"部署成功"弹框，零手动
-  if (!process.env.FIN_SILENT) showMsg(APP_NAME + ' 部署成功',
-    '· 文件管理器：http://' + (cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1') + ':' + cfg.ports.http + '/\n' +
-    '· HTTPS：https://' + (cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1') + ':' + cfg.ports.https + '/\n' +
-    '· 配置：' + CONFIG_PATH + '\n\n' +
-    '默认允许浏览全盘。若需限制范围，请编辑 config.json 的 sources.default.roots。\n\n' +
-    '卸载：双击 uninstall.exe（或 html-FileNest.exe --uninstall）',
-    'Information');
+  if (!process.env.FIN_SILENT) {
+    const host = cfg.lan_mode ? (firstLanIp() || '0.0.0.0') : '127.0.0.1';
+    if (UI_LANG === 1) {
+      showMsg(APP_NAME + ' installed',
+        '· File manager: http://' + host + ':' + cfg.ports.http + '/\n' +
+        '· HTTPS: https://' + host + ':' + cfg.ports.https + '/\n' +
+        '· Config: ' + CONFIG_PATH + '\n\n' +
+        'All drives are browsable by default. To restrict access, edit sources.default.roots in config.json.\n\n' +
+        'Uninstall: double-click uninstall.exe (or html-FileNest.exe --uninstall)',
+        'Information');
+    } else {
+      showMsg(APP_NAME + ' 部署成功',
+        '· 文件管理器：http://' + host + ':' + cfg.ports.http + '/\n' +
+        '· HTTPS：https://' + host + ':' + cfg.ports.https + '/\n' +
+        '· 配置：' + CONFIG_PATH + '\n\n' +
+        '默认允许浏览全盘。若需限制范围，请编辑 config.json 的 sources.default.roots。\n\n' +
+        '卸载：双击 uninstall.exe（或 html-FileNest.exe --uninstall）',
+        'Information');
+    }
+  }
 }
 
 async function install() {
   if (!fs.existsSync(INSTALL_DIR)) fs.mkdirSync(INSTALL_DIR, { recursive: true });
-  log('安装目录已就绪：' + INSTALL_DIR);
+  log('安装目录已就绪：' + INSTALL_DIR, 'Install dir ready: ' + INSTALL_DIR);
   if (process.execPath.toLowerCase() !== EXE_PATH.toLowerCase()) {
     fs.copyFileSync(process.execPath, EXE_PATH);
-    log('程序已部署：' + EXE_PATH);
+    log('程序已部署：' + EXE_PATH, 'Program deployed: ' + EXE_PATH);
   } else {
-    log('程序文件已就绪：' + EXE_PATH);
+    log('程序文件已就绪：' + EXE_PATH, 'Program file ready: ' + EXE_PATH);
   }
   // 把独立 UI 页面 index.html 复制到 INSTALL_DIR（源：exe 旁 / 脚本旁 / cwd）
   {
@@ -342,26 +468,26 @@ async function install() {
       if (uiOld !== uiNew) {
         // UI 不做备份（2026-11-23 用户：安装时 index.html 无需备份，需备份的是 config.json）
         fs.writeFileSync(uiDst, uiNew, 'utf8');
-        log('index.html 已部署到 ' + uiDst);
+        log('index.html 已部署到 ' + uiDst, 'index.html deployed to ' + uiDst);
       } else {
-        log('index.html 已是最新，无需更新');
+        log('index.html 已是最新，无需更新', 'index.html is up to date');
       }
       // 旧备份机制遗留的 index.html.bak 顺手清掉
       try { if (fs.existsSync(uiDst + '.bak')) fs.unlinkSync(uiDst + '.bak'); } catch (e) {}
     } else {
-      log('index.html 保持现有版本（从安装目录启动，保留用户修改）');
+      log('index.html 保持现有版本（从安装目录启动，保留用户修改）', 'index.html kept as-is (launched from install dir)');
     }
   }
   // uninstall.exe：一键卸载入口落盘（双击=调 html-FileNest.exe --uninstall），升级时覆盖刷新
   try {
     if (UNINSTALL_EXE_B64) fs.writeFileSync(path.join(INSTALL_DIR, 'uninstall.exe'), Buffer.from(UNINSTALL_EXE_B64, 'base64'));
-    log('卸载入口已就绪：uninstall.exe');
+    log('卸载入口已就绪：uninstall.exe', 'Uninstall entry ready: uninstall.exe');
   } catch (e) {}
   // config.json：缺失→写最新默认；已存在→先备份 config.json.bak，再以最新模板为底合并升级
   // （老配置已有值全部继承含嵌套对象，新键补默认值，模板已废弃的键原样保留不丢）
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
-    log('config.json 已创建（默认配置）');
+    log('config.json 已创建（默认配置）', 'config.json created (defaults)');
   } else {
     let oldRaw = null;
     try { oldRaw = fs.readFileSync(CONFIG_PATH, 'utf8'); } catch (e) {}
@@ -371,12 +497,12 @@ async function install() {
         (oldCfg && typeof oldCfg === 'object' && !Array.isArray(oldCfg)) ? oldCfg : {});
       if (oldRaw != null) { try { fs.writeFileSync(CONFIG_PATH + '.bak', oldRaw, 'utf8'); } catch (e) {} }
       fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), 'utf8');
-      log('config.json 已合并升级到最新模板（原配置值已继承，备份 config.json.bak）');
+      log('config.json 已合并升级到最新模板（原配置值已继承，备份 config.json.bak）', 'config.json upgraded to latest template (values inherited, backup config.json.bak)');
     } catch (e) {
       // 老 config.json 无法解析：备份原文后重置为最新默认
       try { if (oldRaw != null) fs.writeFileSync(CONFIG_PATH + '.bak', oldRaw, 'utf8'); } catch (e2) {}
       fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
-      log('config.json 无法解析，已备份 config.json.bak 并重置为默认配置');
+      log('config.json 无法解析，已备份 config.json.bak 并重置为默认配置', 'config.json unreadable, backed up as config.json.bak and reset to defaults');
     }
   }
   // UV_THREADPOOL_SIZE=64：fs 线程池默认 4 线程，被慢盘/死 UNC 占满时目录枚举整体卡死
@@ -391,28 +517,28 @@ async function install() {
   } catch (e) {
     if (!fs.existsSync(VBS_PATH)) fs.writeFileSync(VBS_PATH, vbsBody, 'ascii');
   }
-  log('启动脚本已就绪：start.vbs');
+  log('启动脚本已就绪：start.vbs', 'Start script ready: start.vbs');
   if (!fs.existsSync(PFX_PATH)) {
     makeCert();
-    log('HTTPS 证书已生成');
+    log('HTTPS 证书已生成', 'HTTPS certificate generated');
   } else {
-    log('HTTPS 证书已存在，跳过生成');
+    log('HTTPS 证书已存在，跳过生成', 'HTTPS certificate exists, generation skipped');
   }
 
   spawnSync('schtasks', ['/create', '/tn', TASK_NAME,
     '/tr', 'wscript.exe "' + VBS_PATH + '"',
     '/sc', 'onlogon', '/rl', 'highest', '/f'],
     { stdio: 'ignore', windowsHide: true });
-  log('开机自启任务已注册');
+  log('开机自启任务已注册', 'Autostart task registered');
 
-  log('服务启动中…');
+  log('服务启动中…', 'Starting service…');
   spawn('wscript.exe', [VBS_PATH],
     { detached: true, stdio: 'ignore', windowsHide: true }).unref();
 
   const cfg = loadConfig();
   for (let i = 0; i < 50; i++) {
     if (await portOpen(cfg.ports.http)) {
-      log('服务已就绪：http://127.0.0.1:' + cfg.ports.http + '/');
+      log('服务已就绪：http://127.0.0.1:' + cfg.ports.http + '/', 'Service ready: http://127.0.0.1:' + cfg.ports.http + '/');
       return;
     }
     await sleep(300);
@@ -5181,7 +5307,13 @@ async function extractAllImpl(res, data, cfg) {
 
 async function mvOp(res, data, cfg) {
   const src = resolveAllowedPath(data.from, cfg);
-  const dst = resolveAllowedPath(data.to, cfg);
+  let dst = resolveAllowedPath(data.to, cfg);
+  // 目标是已存在目录时自动拼上源文件名（"移动到"传目录路径的常见用法）；
+  // 否则 rename 对目录目标报 EPERM（2026-12-16 实测）。目标不存在=视为完整目标文件路径
+  try {
+    const dstSt = await fs.promises.stat(dst);
+    if (dstSt.isDirectory()) dst = path.win32.join(dst, path.win32.basename(src));
+  } catch (e) {}
   const st = await fs.promises.stat(src);
   if (!st.isDirectory()) {
     const extCheck = checkExtension(dst, cfg);
@@ -5225,7 +5357,13 @@ async function mvOp(res, data, cfg) {
 // 递归复制文件 / 目录（POST /api/cp {from, to}）
 async function cpOp(res, data, cfg) {
   const src = resolveAllowedPath(data.from, cfg);
-  const dst = resolveAllowedPath(data.to, cfg);
+  let dst = resolveAllowedPath(data.to, cfg);
+  // 目标是已存在目录时自动拼上源文件名（"复制到"传目录路径的常见用法）；
+  // 否则 copyfile 对目录目标报 EPERM（2026-12-16 实测）。目标不存在=视为完整目标文件路径
+  try {
+    const dstSt = await fs.promises.stat(dst);
+    if (dstSt.isDirectory()) dst = path.win32.join(dst, path.win32.basename(src));
+  } catch (e) {}
   if (path.win32.normalize(src).toLowerCase() === path.win32.normalize(dst).toLowerCase()) {
     throw new Error('source and destination are the same');
   }
@@ -5916,7 +6054,14 @@ function portOpen(port) {
   });
 }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-function log(s) { try { console.log('[html-FileNest] ' + s); } catch (e) {} }
+// 安装 UI 状态（2026-12-16 安装向导）：UI_LANG 0=中文 1=English；UI_STEP_FILE 非空时步骤行同步写文件供进度窗轮询
+let UI_LANG = 0;
+let UI_STEP_FILE = null;
+function log(s, sEn) {
+  const out = (UI_LANG === 1 && sEn) ? sEn : s;
+  try { console.log('[html-FileNest] ' + out); } catch (e) {}
+  if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, out + '\n'); } catch (e) {} }
+}
 
 // ============ UI 页面 ============
 // UI 已抽离为独立文件 index.html（部署于 INSTALL_DIR 或与本文件同目录），
