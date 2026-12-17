@@ -40,16 +40,32 @@ JS_BUNDLED = JS_BUNDLED.replace(
 
 // 注入卸载器 uninstall.exe（csc 编译 C# stub）：install() 落盘 INSTALL_DIR\uninstall.exe，
 // 用户双击一键卸载（内部调 html-FileNest.exe --uninstall）。编译失败给空串，install 跳过落盘。
+// C# 资产注入：logo/图标 base64 写进 cs 源占位符（uihost 与卸载存根共用同一套 UI 样式）。
+const ASSET_LOGO64 = readFileSync('./vendor/logo34.png').toString('base64');
+const ASSET_ICON64 = readFileSync('./icon.ico').toString('base64');
+function compileCs(kind: string, srcPath: string): string {
+  const tmpSrc = process.cwd() + '\\vendor\\_cs_tmp_' + kind + '.cs';
+  const raw = readFileSync(srcPath, 'utf8')
+    .replace('__UIHOST_LOGO64__', ASSET_LOGO64)
+    .replace('__UIHOST_ICON64__', ASSET_ICON64);
+  writeFileSync(tmpSrc, raw, 'utf8');
+  try {
+    const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
+    const out = process.cwd() + '\\dist\\_cs_' + kind + '.exe';
+    const rr = Bun.spawnSync([csc, '/nologo', '/target:winexe', '/out:' + out,
+      '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', tmpSrc]);
+    if (rr.exitCode !== 0) throw new Error(String(rr.stdout || '') + String(rr.stderr || ''));
+    const b64 = readFileSync(out).toString('base64');
+    unlinkSync(out);
+    return b64;
+  } finally {
+    try { unlinkSync(tmpSrc); } catch (e) {}
+  }
+}
+
 let unB64 = '';
 try {
-  const csc = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe';
-  const unOut = process.cwd() + '\\dist\\_uninstall_stub.exe';
-  const csSrc = process.cwd() + '\\vendor\\uninstall_stub.cs';
-  const rr = Bun.spawnSync([csc, '/nologo', '/target:winexe', '/out:' + unOut,
-    '/r:System.Windows.Forms.dll', csSrc]);
-  if (rr.exitCode !== 0) throw new Error(String(rr.stdout || '') + String(rr.stderr || ''));
-  unB64 = readFileSync(unOut).toString('base64');
-  unlinkSync(unOut);
+  unB64 = compileCs('stub', process.cwd() + '\\vendor\\uninstall_stub.cs');
   console.log('Uninstall stub: ' + unB64.length + 'B(base64)');
 } catch (e) {
   console.log('Uninstall stub 编译失败（产物不带 uninstall.exe）:', String(e));
@@ -57,6 +73,20 @@ try {
 JS_BUNDLED = JS_BUNDLED.replace(
   '__EMBEDDED_UNINSTALL_EXE__',
   JSON.stringify(unB64)
+);
+
+// 注入原生 UI 辅助 uihost.exe（语言窗/进度窗/收尾框）：powershell+WPF 在低内存机器起窗要 6~15s，
+// 是"双击 30 秒才见界面"的大头；原生 WinForms 亚秒级。编译失败给空串，UI 走 powershell 兜底。
+let uhB64 = '';
+try {
+  uhB64 = compileCs('uihost', process.cwd() + '\\vendor\\uihost.cs');
+  console.log('UI host: ' + uhB64.length + 'B(base64)');
+} catch (e) {
+  console.log('uihost 编译失败（UI 走 powershell 兜底）:', String(e));
+}
+JS_BUNDLED = JS_BUNDLED.replace(
+  '__EMBEDDED_UIHOST__',
+  JSON.stringify(uhB64)
 );
 
 // 写临时文件编译
