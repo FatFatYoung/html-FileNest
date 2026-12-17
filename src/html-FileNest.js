@@ -55,7 +55,7 @@ const TASK_NAME   = SANDBOX ? 'html-FileNest-fin-test' : 'html-FileNest';
 const CERT_CN     = SANDBOX ? 'html-FileNest FinTest' : 'html-FileNest';
 const PFX_PASS    = 'htmlfilenest';
 
-// 默认端口（避让原 htmlFileAgent 的 19000/19443）
+// 默认端口（避让既有产品占用的 19000/19443）
 const DEFAULT_PORTS = { http: 20000, https: 20443 };
 
 // ============ 默认配置 ============
@@ -292,9 +292,41 @@ async function uninstallProduct(name, knownDir) {
   log(name + ' cleanup done');
 }
 
-// —— 安装向导 UI（2026-12-16）：语言选择窗 + 进度窗（PowerShell WinForms，既定设计风格）——
+// —— 安装向导 UI（2026-12-16）：语言选择窗 + 进度窗（既定设计风格）——
 // 语言窗阻塞返回 0=zh / 1=en / -1=用户取消；进度窗后台轮询步骤文件随安装推进刷新，DONE/FAIL 后自关
+// 2026-12-17：powershell+WPF 起窗在低内存机器要 6~15s，是"双击 30 秒才见界面"的大头；
+// uihost.exe（构建期 csc 编译嵌入）原生 WinForms 亚秒级起窗，优先走它，powershell 作兜底
+let _uiHostPath = null;
+function getUiHost() {
+  if (_uiHostPath !== null) return _uiHostPath;
+  _uiHostPath = '';
+  try {
+    if (typeof UIHOST_B64 === 'string' && UIHOST_B64.length > 64) {
+      const p = path.join(process.env.TEMP || process.env.TMP || '.', 'fn_uihost.exe');
+      const buf = Buffer.from(UIHOST_B64, 'base64');
+      let ok = false;
+      try { ok = fs.statSync(p).size === buf.length; } catch {}
+      if (!ok) fs.writeFileSync(p, buf);
+      _uiHostPath = p;
+    }
+  } catch (e) { _uiHostPath = ''; }
+  return _uiHostPath;
+}
 function pickInstallLang() {
+  // 原生语言窗优先（秒开）；失败回退 powershell。
+  // 注意：不带 windowsHide——bun 的 windowsHide=STARTUPINFO SW_HIDE，会把 WinForms 窗口整个藏掉（2026-12-17 实证）
+  const uh = getUiHost();
+  if (uh) {
+    try {
+      const langOut = path.join(process.env.TEMP || process.env.TMP || '.', 'fn_lang_out.txt');
+      try { fs.writeFileSync(langOut, '', 'utf8'); } catch {}
+      spawnSync(uh, ['--lang', langOut], { stdio: ['ignore', 'ignore', 'ignore'] });
+      const out = (fs.readFileSync(langOut, 'utf8') || '').trim().toLowerCase();
+      if (out === 'en') return 1;
+      if (out === 'zh') return 0;
+      if (out === 'cancel') process.exit(0);   // 用户取消：显式退出
+    } catch {}
+  }
   const ps = `
 Add-Type -AssemblyName PresentationFramework
 $xaml = @'
@@ -344,6 +376,16 @@ function spawnProgressWindow(opts) { try { fs.writeFileSync(path.join(process.en
   const doneTxt = opts.doneTxt || (UI_LANG === 1 ? 'Setup completed' : '安装完成');
   const steps = opts.steps || 16;
   const subtitle = opts.subtitle || 'Setup';
+  // 原生进度窗优先（秒开）；失败回退 powershell。
+  // 不带 windowsHide（bun 的 windowsHide=SW_HIDE 会藏掉 WinForms 窗口，2026-12-17 实证）
+  const uh = getUiHost();
+  if (uh) {
+    try {
+      spawn(uh, ['--progress', UI_STEP_FILE, String(steps), title, subtitle, doneTxt],
+        { detached: true, stdio: ['ignore', 'ignore', 'ignore'] }).unref();
+      return;
+    } catch {}
+  }
   const ps = `
 Add-Type -AssemblyName PresentationFramework
 $stepFile = '${UI_STEP_FILE.replace(/\'/g, "''")}'
@@ -351,7 +393,7 @@ $steps = ${steps}
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="${title}" Width="460" Height="330"
+        Title="${title}" Width="560" Height="520"
         WindowStartupLocation="CenterScreen" ResizeMode="NoResize" Background="White">
   <DockPanel>
     <Border DockPanel.Dock="Top" Background="#1F5AA6" Height="58">
@@ -362,9 +404,9 @@ $xaml = @'
       </StackPanel>
     </Border>
     <Canvas Margin="0,12,0,0">
-      <ProgressBar x:Name="bar" Canvas.Left="24" Canvas.Top="16" Width="412" Height="22" Maximum="${steps}" Foreground="#1F5AA6" Background="#EEEEEE"/>
-      <TextBlock x:Name="cur" Canvas.Left="24" Canvas.Top="50" Width="412" FontFamily="Microsoft YaHei" FontSize="13"/>
-      <ListBox x:Name="lb" Canvas.Left="24" Canvas.Top="80" Width="412" Height="182" FontFamily="Microsoft YaHei" FontSize="11" BorderBrush="#DDDDDD"/>
+      <ProgressBar x:Name="bar" Canvas.Left="24" Canvas.Top="16" Width="512" Height="22" Maximum="${steps}" Foreground="#1F5AA6" Background="#EEEEEE"/>
+      <TextBlock x:Name="cur" Canvas.Left="24" Canvas.Top="50" Width="512" FontFamily="Microsoft YaHei" FontSize="13"/>
+      <ListBox x:Name="lb" Canvas.Left="24" Canvas.Top="80" Width="512" Height="340" FontFamily="Microsoft YaHei" FontSize="11" BorderBrush="#DDDDDD"/>
     </Canvas>
   </DockPanel>
 </Window>
@@ -376,8 +418,8 @@ $logoBmp.StreamSource = New-Object System.IO.MemoryStream(,[Convert]::FromBase64
 $logoBmp.EndInit()
 $w.Icon = $logoBmp
 try { $w.FindName('logoimg').Source = $logoBmp } catch {}
-$w.Left = [System.Windows.SystemParameters]::PrimaryScreenWidth/2 - 230
-$w.Top = [System.Windows.SystemParameters]::PrimaryScreenHeight/2 - 165
+$w.Left = [System.Windows.SystemParameters]::PrimaryScreenWidth/2 - 280
+$w.Top = [System.Windows.SystemParameters]::PrimaryScreenHeight/2 - 260
 $bar = $w.FindName('bar')
 $cur = $w.FindName('cur')
 $lb = $w.FindName('lb')
@@ -593,6 +635,11 @@ function resolveUiLang() {
   if (v === 'en') return 1;
   if (v === 'zh') return 0;
   try {
+    // Intl 直读系统区域（零成本，2026-12-17）：省掉 powershell 探测起窗开销（低内存机器 1~5s）
+    const loc = String((Intl.DateTimeFormat().resolvedOptions().locale || '')).toLowerCase();
+    if (loc) return loc.indexOf('zh') === 0 ? 0 : 1;
+  } catch {}
+  try {
     const r = runPS('[System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName');
     return ((r.stdout || '').trim().toLowerCase() === 'zh') ? 0 : 1;
   } catch { return 0; }
@@ -645,9 +692,7 @@ function doUninstall() {
   log('卸载完成', 'Uninstall completed');
   if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch {} }
   // 收尾弹框只写一行完成（2026-12-17 反馈：不写复杂说明，语言跟随用户配置）
-  runPS("Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('" +
-    (UI_LANG === 1 ? 'html-FileNest uninstalled' : 'html-FileNest 卸载完成') +
-    "', 'html-FileNest', 'OK', 'Information') | Out-Null");
+  showMsg(UI_LANG === 1 ? 'html-FileNest uninstalled' : 'html-FileNest 卸载完成', '', 'Information');
 }
 
 // ============ 服务停止/重启（客户机运维入口） ============
@@ -986,6 +1031,7 @@ const UI_HTML_DEPLOY = __EMBEDDED_UI_HTML__;
 // ★ 第三方开源许可全文（嵌入 exe，--licenses 可随时查看）
 const THIRD_PARTY_NOTICES = __EMBEDDED_NOTICES__;
 const UNINSTALL_EXE_B64 = __EMBEDDED_UNINSTALL_EXE__;   // uninstall.exe（base64）；build.ts 注入，install() 落盘供用户一键卸载
+const UIHOST_B64 = __EMBEDDED_UIHOST__;   // 原生 UI 辅助 uihost.exe（base64）；build.ts 注入，语言窗/进度窗/提示框秒开
 
 // ★ Ghostscript 最小集 ZIP（base64，构建期注入）：首次渲染 EPS 时解包到 INSTALL_DIR\gs\
 const EMBEDDED_GS_ZIP_B64 = __EMBEDDED_GS_ZIP_B64__;
@@ -1933,13 +1979,17 @@ function indexRowUpsert(parent, name, type, size, mtime) {
 }
 function indexInvalidate(full) {
   // 子树失效：清自己（含父目录里的行）与整个子树的"已扫过"标记和条目行；
-  // substr 前缀匹配防 LIKE 通配符注入，COLLATE NOCASE 对齐路径大小写
+  // COLLATE NOCASE 对齐路径大小写；前缀区间走主键索引（2026-12-17：substr 全表扫描
+  // 在 46 万行/300MB 库上单次删除要 30s，区间化后同查询计划变 SEARCH，单文件删除毫秒级）
   _dirtyDirs.delete(String(full));   // 2026-12-15：失效目录同时清 overlay
   const db = indexDb(); if (!db) return;
   try {
     const pre = String(full) + '\\';
-    db.query('DELETE FROM dirs WHERE path = ? COLLATE NOCASE OR substr(path, 1, ?) = ? COLLATE NOCASE').run(full, pre.length, pre);
-    db.query('DELETE FROM files WHERE path = ? COLLATE NOCASE OR substr(path, 1, ?) = ? COLLATE NOCASE').run(full, pre.length, pre);
+    const preEnd = pre + '\uFFFF';
+    db.query('DELETE FROM dirs WHERE path = ?1 COLLATE NOCASE').run(full);
+    db.query('DELETE FROM dirs WHERE path >= ?1 COLLATE NOCASE AND path < ?2 COLLATE NOCASE').run(pre, preEnd);
+    db.query('DELETE FROM files WHERE path = ?1 COLLATE NOCASE').run(full);
+    db.query('DELETE FROM files WHERE path >= ?1 COLLATE NOCASE AND path < ?2 COLLATE NOCASE').run(pre, preEnd);
   } catch (e) { log('index invalidate skip: ' + (e && e.message || e)); }
 }
 function indexMove(src, dst) {
@@ -6116,6 +6166,16 @@ function runPS(script) {
     { encoding: 'utf8', windowsHide: true });
 }
 function showMsg(title, msg, icon) {
+  // 原生 uihost 提示框优先（秒开，2026-12-17）；Error/Warning 图标与 powershell 兜底走原路。
+  // 不带 windowsHide（bun 的 windowsHide=SW_HIDE 会藏掉 WinForms 窗口）
+  const uh = getUiHost();
+  if (uh && icon !== 'Error' && icon !== 'Warning') {
+    try {
+      const full = String(title) + (msg ? "\n\n" + String(msg) : '');
+      const r = spawnSync(uh, ['--msg', full], { stdio: ['ignore', 'ignore', 'ignore'] });
+      if (r && r.status === 0) return;
+    } catch {}
+  }
   const t = String(title).replace(/'/g, "''");
   const m = (t + "\n\n" + String(msg)).replace(/'/g, "''").replace(/\r?\n/g, "' + [char]10 + '");
   const ic = icon === 'Error' ? 'Error' : (icon === 'Warning' ? 'Warning' : 'Information');
