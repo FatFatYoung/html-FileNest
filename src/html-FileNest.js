@@ -203,7 +203,7 @@ async function removeWithRetry(p, isDir) {
       if (isDir) fs.rmSync(p, { recursive: true, force: true });
       else fs.rmSync(p, { force: true });
       return true;
-    } catch (e) {}
+    } catch {}
     await sleep(300);
   }
   return false;
@@ -236,7 +236,7 @@ async function uninstallProduct(name, knownDir) {
           candidates.push(isFile ? path.win32.dirname(p) : p);
         }
       }
-    } catch (e) {}
+    } catch {}
     candidates.push('C:\\' + name);
   }
   // 1) 杀进程并等真正退出（句柄释放后才能删文件）。正常=按进程名杀（排除自身，
@@ -256,7 +256,7 @@ async function uninstallProduct(name, knownDir) {
     : "Write-Output (@(Get-Process -Name " + psQ(name) + " -ErrorAction SilentlyContinue | " +
       "Where-Object { $_.Id -ne " + selfPid + " }).Count)";
   log('正在停止旧版服务…', 'Stopping old service…');
-  try { runPS(killQ); } catch (e) {}
+  try { runPS(killQ); } catch {}
   for (let i = 0; i < 10; i++) {
     let alive = '';
     try { alive = runPS(aliveQ).stdout || ''; } catch (e) { break; }
@@ -265,8 +265,8 @@ async function uninstallProduct(name, knownDir) {
   }
   log('旧版服务已停止', 'Old service stopped');
   // 2) 删计划任务（TASK_NAME；沙箱名与真实安装隔离）
-  spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: 'ignore', windowsHide: true });
-  spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: 'ignore', windowsHide: true });
+  spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+  spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   log('旧版自启任务已移除', 'Old autostart task removed');
   // 3) 清安装目录程序文件（逐候选；发现型候选的目录名必须等于产品名才删，防误删）
   //    不整目录盲删——盲删会把用户配置一锅端；被占用文件抛错时又半途而废留下残留
@@ -287,7 +287,7 @@ async function uninstallProduct(name, knownDir) {
         const isDir = fs.statSync(full).isDirectory();
         if (!(await removeWithRetry(full, isDir))) log(name + ' cleanup locked, left: ' + full);
       }
-    } catch (e) {}
+    } catch {}
   }
   log(name + ' cleanup done');
 }
@@ -296,76 +296,96 @@ async function uninstallProduct(name, knownDir) {
 // 语言窗阻塞返回 0=zh / 1=en / -1=用户取消；进度窗后台轮询步骤文件随安装推进刷新，DONE/FAIL 后自关
 function pickInstallLang() {
   const ps = `
-Add-Type -AssemblyName System.Windows.Forms
-$f = New-Object Windows.Forms.Form
-$f.Text = 'html-FileNest Setup'
-$f.Size = New-Object System.Drawing.Size(400,200)
-$f.StartPosition = 'CenterScreen'
-$f.FormBorderStyle = 'FixedDialog'
-$f.MaximizeBox = $false
-$f.MinimizeBox = $false
-$l = New-Object Windows.Forms.Label
-$l.Text = '请选择语言 / Select language'
-$l.Font = New-Object System.Drawing.Font('Microsoft YaHei', 11)
-$l.Location = New-Object System.Drawing.Point(95,25)
-$l.AutoSize = $true
-$b1 = New-Object Windows.Forms.Button
-$b1.Text = '中文'
-$b1.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
-$b1.Size = New-Object System.Drawing.Size(110,36)
-$b1.Location = New-Object System.Drawing.Point(60,90)
-$b2 = New-Object Windows.Forms.Button
-$b2.Text = 'English'
-$b2.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
-$b2.Size = New-Object System.Drawing.Size(110,36)
-$b2.Location = New-Object System.Drawing.Point(220,90)
-$b1.Add_Click({ $f.Tag = 'zh'; $f.Close() })
-$b2.Add_Click({ $f.Tag = 'en'; $f.Close() })
-$f.Controls.AddRange(@($l,$b1,$b2))
-$f.ShowDialog() | Out-Null
-Write-Output ([string]$f.Tag)
+Add-Type -AssemblyName PresentationFramework
+$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="html-FileNest Installer" Width="450" Height="330" WindowStartupLocation="CenterScreen" Topmost="True" ResizeMode="NoResize" Background="#F0F0F0">
+  <StackPanel Margin="0,45,0,15">
+    <TextBlock Text="Please select language / &#x8BF7;&#x9009;&#x62E9;&#x8BED;&#x8A00;" FontFamily="Microsoft YaHei" FontSize="18" FontWeight="Bold" HorizontalAlignment="Center"/>
+    <StackPanel Margin="0,35,0,0" HorizontalAlignment="Center">
+      <RadioButton x:Name="rEn" Content="English" IsChecked="True" FontFamily="Microsoft YaHei" FontSize="14" Margin="0,0,0,15"/>
+      <RadioButton x:Name="rZh" Content="&#x7B80;&#x4F53;&#x4E2D;&#x6587;" FontFamily="Microsoft YaHei" FontSize="14"/>
+    </StackPanel>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,35,0,0">
+      <Button x:Name="bOk" Content="OK / &#x786E;&#x5B9A;" Width="125" Height="38" Margin="0,0,25,0" FontFamily="Microsoft YaHei" FontSize="14" IsDefault="True"/>
+      <Button x:Name="bCancel" Content="Cancel / &#x53D6;&#x6D88;" Width="125" Height="38" FontFamily="Microsoft YaHei" FontSize="14" IsCancel="True"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+$w = [Windows.Markup.XamlReader]::Parse($xaml)
+try {
+  $icon = New-Object System.Drawing.Icon([System.IO.MemoryStream]::new([Convert]::FromBase64String('AAABAAEAQEAAAAAAIAD/AAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAABAAAAAQAgGAAAAqmlx3gAAAMZJREFUeJzt2rFNxEAYROF3TxwVUATRVUBAjVREQAXUQQUQHBXYWtki+Jn5Uu9I+ySHC1VVVVVVleiycuj74/XOUI8v77uN/uf4lft7ZjzFXodHRhNt9Ug4CSfhJJyEk3ASTsJJOAn3sHLo+nRjqp+vz3N/wHVw/Mr9PTOeYq/DI6OJtnoknISTcBJOwkk4CSfhJJyEk3ASTsJJOAkn4SSchJNwEk7CSTi3Plye35beEE6x1eOR0TR7HZ4ZTzD9/lVVVVX8lV8fTx9YidLOLgAAAABJRU5ErkJggg==')))
+  $w.Icon = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($icon.Handle, [System.Windows.Int32Rect]::Empty, [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+} catch {}
+$w.Topmost = $true
+$w.Left = [System.Windows.SystemParameters]::PrimaryScreenWidth/2 - 225
+$w.Top = [System.Windows.SystemParameters]::PrimaryScreenHeight/2 - 165
+[void]$w.Add_Closing({ if (-not $w.Tag) { $w.Tag = 'cancel' } })
+[void]$w.FindName('bOk').Add_Click({ $w.Tag = if ($w.FindName('rEn').IsChecked) { 'en' } else { 'zh' }; $w.Close() })
+[void]$w.FindName('bCancel').Add_Click({ $w.Tag = 'cancel'; $w.Close() })
+$w.ShowDialog() | Out-Null
+if ($w.Tag) { Write-Output ([string]$w.Tag) } else { Write-Output 'cancel' }
 `;
   try {
-    const out = (runPS(ps).stdout || '').trim();
-    if (out === 'zh') return 0;
+    const out = (runPS(ps).stdout || '').trim().toLowerCase();
     if (out === 'en') return 1;
-    return -1;
-  } catch (e) { return 0; }   // 语言窗异常不挡安装：默认中文继续
+    if (out === 'cancel') { process.exit(0); }   // 用户取消：显式退出
+    return 0;   // zh / 空输出（技术失败）：默认中文继续，安装永不无声退出
+  } catch (e) { return 0; }
 }
-function startInstallProgressUi() {
+function initUiStepFile() {
   const dir = process.env.TEMP || process.env.TMP || '.';
   UI_STEP_FILE = path.join(dir, 'fn_inst_ui.txt');
-  try { fs.writeFileSync(UI_STEP_FILE, '', 'utf8'); } catch (e) {}
-  const title = UI_LANG === 1 ? 'html-FileNest Setup' : 'html-FileNest 安装向导';
-  const doneTxt = UI_LANG === 1 ? 'Setup completed' : '安装完成';
+  try { fs.writeFileSync(UI_STEP_FILE, '', 'utf8'); } catch {}
+}
+function spawnProgressWindow(opts) { try { fs.writeFileSync(path.join(process.env.TEMP || '.', 'fn_spw_ran.txt'), 'ran', 'utf8'); } catch {}
+  opts = opts || {};
+  const title = opts.title || (UI_LANG === 1 ? 'html-FileNest Setup' : 'html-FileNest 安装向导');
+  const doneTxt = opts.doneTxt || (UI_LANG === 1 ? 'Setup completed' : '安装完成');
+  const steps = opts.steps || 16;
+  const subtitle = opts.subtitle || 'Setup';
   const ps = `
-Add-Type -AssemblyName System.Windows.Forms
-$stepFile = '${UI_STEP_FILE.replace(/'/g, "''")}'
-$steps = 16
-$f = New-Object Windows.Forms.Form
-$f.Text = '${title}'
-$f.Size = New-Object System.Drawing.Size(460,340)
-$f.StartPosition = 'CenterScreen'
-$f.FormBorderStyle = 'FixedDialog'
-$f.MaximizeBox = $false
-$bar = New-Object Windows.Forms.ProgressBar
-$bar.Location = New-Object System.Drawing.Point(20,20)
-$bar.Size = New-Object System.Drawing.Size(410,26)
-$bar.Maximum = $steps
-$cur = New-Object Windows.Forms.Label
-$cur.Location = New-Object System.Drawing.Point(20,58)
-$cur.Size = New-Object System.Drawing.Size(410,24)
-$cur.Font = New-Object System.Drawing.Font('Microsoft YaHei', 10)
-$lb = New-Object Windows.Forms.ListBox
-$lb.Location = New-Object System.Drawing.Point(20,90)
-$lb.Size = New-Object System.Drawing.Size(410,200)
-$lb.Font = New-Object System.Drawing.Font('Microsoft YaHei', 9)
-$f.Controls.AddRange(@($bar,$cur,$lb))
-$t = New-Object Windows.Forms.Timer
-$t.Interval = 400
-$t.Add_Tick({
+Add-Type -AssemblyName PresentationFramework
+$stepFile = '${UI_STEP_FILE.replace(/\'/g, "''")}'
+$steps = ${steps}
+$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="${title}" Width="460" Height="330"
+        WindowStartupLocation="CenterScreen" ResizeMode="NoResize" Background="White">
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#1F5AA6" Height="58">
+      <StackPanel Orientation="Horizontal" Margin="16,0,0,0" VerticalAlignment="Center">
+        <Image x:Name="logoimg" Width="34" Height="34"/>
+        <TextBlock Text="html-FileNest" Foreground="White" FontFamily="Microsoft YaHei" FontSize="18" FontWeight="Bold" VerticalAlignment="Center" Margin="12,0,0,0"/>
+        <TextBlock Text="${subtitle}" Foreground="#BFD4F0" FontFamily="Microsoft YaHei" FontSize="12" VerticalAlignment="Center" Margin="6,3,0,0"/>
+      </StackPanel>
+    </Border>
+    <Canvas Margin="0,12,0,0">
+      <ProgressBar x:Name="bar" Canvas.Left="24" Canvas.Top="16" Width="412" Height="22" Maximum="${steps}" Foreground="#1F5AA6" Background="#EEEEEE"/>
+      <TextBlock x:Name="cur" Canvas.Left="24" Canvas.Top="50" Width="412" FontFamily="Microsoft YaHei" FontSize="13"/>
+      <ListBox x:Name="lb" Canvas.Left="24" Canvas.Top="80" Width="412" Height="182" FontFamily="Microsoft YaHei" FontSize="11" BorderBrush="#DDDDDD"/>
+    </Canvas>
+  </DockPanel>
+</Window>
+'@
+$w = [Windows.Markup.XamlReader]::Parse($xaml)
+$logoBmp = New-Object Windows.Media.Imaging.BitmapImage
+$logoBmp.BeginInit()
+$logoBmp.StreamSource = New-Object System.IO.MemoryStream(,[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAA2ElEQVR4nN2YQQ6CMBBFf3+8hxzKhIhXcelVxJB4KOYkugEDBmjA1vn6liSdeZ2Z0LQBM+yr+oGMWF2Fqe/h2yIxMXrKTOWkp8xUbnrL9PQOo5YpEBSqM0SuQoQYuxRBmsth9ZryfM9ToWaDzP+0rEm8+4+Fyq7P7fWYLGFxui1uNPofahPKDKU2zVCbQSYWV26oCTEIMQgxCDEIMQgxCDEIMQgxiF8SKhYOQZfDNYdULJ7eNchmXiE8sLoKmkNtAlWyzuFVIU8pG+QetcxDyt5yzgp4Pek9AQPlRa3IHmluAAAAAElFTkSuQmCC'))
+$logoBmp.EndInit()
+$w.Icon = $logoBmp
+try { $w.FindName('logoimg').Source = $logoBmp } catch {}
+$w.Left = [System.Windows.SystemParameters]::PrimaryScreenWidth/2 - 230
+$w.Top = [System.Windows.SystemParameters]::PrimaryScreenHeight/2 - 165
+$bar = $w.FindName('bar')
+$cur = $w.FindName('cur')
+$lb = $w.FindName('lb')
+$t = New-Object Windows.Threading.DispatcherTimer
+$t.Interval = [TimeSpan]::FromMilliseconds(700)
+[void]$t.Add_Tick({
   if (Test-Path $stepFile) {
-    $lines = @(Get-Content $stepFile -ErrorAction SilentlyContinue)
+    $lines = @(Get-Content $stepFile -Encoding UTF8 -ErrorAction SilentlyContinue)
     if ($lines.Count -gt 0) {
       $bar.Value = [Math]::Min($lines.Count, $steps)
       $cur.Text = $lines[$lines.Count - 1]
@@ -378,42 +398,60 @@ $t.Add_Tick({
         $t.Stop()
         if ($lines[$lines.Count - 1] -notmatch '^FAIL') { $cur.Text = '${doneTxt}'; $bar.Value = $steps }
         Start-Sleep -Seconds 2
-        $f.Close()
+        $w.Close()
       }
     }
   }
 })
-$t.Start()
-$f.ShowDialog() | Out-Null
+[void]$w.Add_SourceInitialized({ $t.Start() })
+$w.Topmost = $true
+$w.Activate() | Out-Null
+$w.ShowDialog() | Out-Null
 `;
   try {
-    spawn('powershell',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
-      { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  } catch (e) {}
+    const ps1 = path.join(process.env.TEMP || '.', 'fn_prog.ps1');
+    fs.writeFileSync(ps1, '\uFEFF' + ps, 'utf8');
+    spawnSync('powershell', ['-NoProfile', '-Command',
+      'Start-Process powershell -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File","' + ps1 + '") -WindowStyle Hidden'],
+      { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'], timeout: 8000 });
+  } catch (e) { try { fs.writeFileSync(path.join(process.env.TEMP || '.', 'fn_prog_err.txt'), String(e && e.stack || e), 'utf8'); } catch {} }
 }
-
-async function doAuto() {
+async function doAuto() { try { fs.writeFileSync(path.join(process.env.TEMP || '.', 'fn_doauto_ran.txt'), 'ran', 'utf8'); } catch {}
+  {
+    const li = process.argv.indexOf('--fin-lang');
+    if (li >= 0 && !process.env.FIN_UI_LANG) process.env.FIN_UI_LANG = process.argv[li + 1] || 'zh';
+  }
   const cfg = loadConfig();
   // 安装/升级=全新替换：先强卸载旧版再安装（2026-11-18 自特例版引入）。
   // 原"已在运行"拦截会在服务运行时直接 return，升级永远轮不到（特例版 2026-11-16 教训）
+  // 安装向导 UI：语言窗先弹（不需要权限，双击立即有反馈，2026-12-16 实证修复"双击无反应"），
+  // 选完语言起进度窗，再提权安装；FIN_UI_LANG/FIN_UI_SPAWNED 环境变量随提权继承防重复
+  if (!process.env.FIN_SILENT) {
+    if (!process.env.FIN_UI_LANG) {
+      UI_LANG = pickInstallLang();
+      if (UI_LANG < 0) process.exit(0);   // 用户取消安装（显式退出，2026-12-16 实测 then 链退不掉）
+      process.env.FIN_UI_LANG = UI_LANG === 1 ? 'en' : 'zh';
+    } else {
+      UI_LANG = process.env.FIN_UI_LANG === 'en' ? 1 : 0;
+    }
+    initUiStepFile();
+    if (!process.env.FIN_UI_SPAWNED) {
+      process.env.FIN_UI_SPAWNED = '1';
+      spawnProgressWindow();
+    }
+  }
   if (!isAdmin()) {
     // 提权重启透传沙箱锚点（--fin-install-dir 在文件头还原），防 UAC 后回落默认目录
-    elevateSelf(process.env.FIN_INSTALL_DIR ? ['--fin-install-dir', process.env.FIN_INSTALL_DIR] : []);
+    elevateSelf([...(process.env.FIN_INSTALL_DIR ? ['--fin-install-dir', process.env.FIN_INSTALL_DIR] : []),
+        ...(process.env.FIN_UI_LANG ? ['--fin-lang', process.env.FIN_UI_LANG] : [])]);
     return;
-  }
-  // 安装向导 UI：语言选择 + 进度窗（FIN_SILENT=1 自动更新换手续传入时跳过，零弹窗）
-  if (!process.env.FIN_SILENT) {
-    UI_LANG = pickInstallLang();
-    if (UI_LANG < 0) return;   // 用户取消安装
-    startInstallProgressUi();
   }
   try {
     // 只卸载 html-FileNest 程序文件，用户配置/证书/索引库一律保留（见 uninstallProduct 的 keep 白名单）
     await uninstallProduct('html-FileNest', INSTALL_DIR);
     await install();
     log('安装完成', 'Setup completed');
-    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch (e) {} }
+    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch {} }
   } catch (e) {
     if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: ' + (e && e.message || e) + '\n'); } catch (e2) {} }
     throw e;
@@ -457,7 +495,7 @@ async function install() {
     for (const cand of findUIDirCandidates()) {
       try {
         if (fs.existsSync(cand) && fs.statSync(cand).isFile()) { uiSrc = cand; break; }
-      } catch (e) {}
+      } catch {}
     }
     const uiSamePath = uiSrc && path.resolve(uiSrc).toLowerCase() === path.resolve(uiDst).toLowerCase();
     // 安装/升级必须刷新 UI（修复：旧 index.html 残留 + 装新版本不覆盖，导致界面永不更新）。
@@ -473,7 +511,7 @@ async function install() {
         log('index.html 已是最新，无需更新', 'index.html is up to date');
       }
       // 旧备份机制遗留的 index.html.bak 顺手清掉
-      try { if (fs.existsSync(uiDst + '.bak')) fs.unlinkSync(uiDst + '.bak'); } catch (e) {}
+      try { if (fs.existsSync(uiDst + '.bak')) fs.unlinkSync(uiDst + '.bak'); } catch {}
     } else {
       log('index.html 保持现有版本（从安装目录启动，保留用户修改）', 'index.html kept as-is (launched from install dir)');
     }
@@ -482,7 +520,7 @@ async function install() {
   try {
     if (UNINSTALL_EXE_B64) fs.writeFileSync(path.join(INSTALL_DIR, 'uninstall.exe'), Buffer.from(UNINSTALL_EXE_B64, 'base64'));
     log('卸载入口已就绪：uninstall.exe', 'Uninstall entry ready: uninstall.exe');
-  } catch (e) {}
+  } catch {}
   // config.json：缺失→写最新默认；已存在→先备份 config.json.bak，再以最新模板为底合并升级
   // （老配置已有值全部继承含嵌套对象，新键补默认值，模板已废弃的键原样保留不丢）
   if (!fs.existsSync(CONFIG_PATH)) {
@@ -490,12 +528,12 @@ async function install() {
     log('config.json 已创建（默认配置）', 'config.json created (defaults)');
   } else {
     let oldRaw = null;
-    try { oldRaw = fs.readFileSync(CONFIG_PATH, 'utf8'); } catch (e) {}
+    try { oldRaw = fs.readFileSync(CONFIG_PATH, 'utf8'); } catch {}
     try {
       const oldCfg = oldRaw != null ? JSON.parse(oldRaw) : {};
       const merged = mergeConfigUpgrade(DEFAULT_CONFIG,
         (oldCfg && typeof oldCfg === 'object' && !Array.isArray(oldCfg)) ? oldCfg : {});
-      if (oldRaw != null) { try { fs.writeFileSync(CONFIG_PATH + '.bak', oldRaw, 'utf8'); } catch (e) {} }
+      if (oldRaw != null) { try { fs.writeFileSync(CONFIG_PATH + '.bak', oldRaw, 'utf8'); } catch {} }
       fs.writeFileSync(CONFIG_PATH, JSON.stringify(merged, null, 2), 'utf8');
       log('config.json 已合并升级到最新模板（原配置值已继承，备份 config.json.bak）', 'config.json upgraded to latest template (values inherited, backup config.json.bak)');
     } catch (e) {
@@ -528,12 +566,12 @@ async function install() {
   spawnSync('schtasks', ['/create', '/tn', TASK_NAME,
     '/tr', 'wscript.exe "' + VBS_PATH + '"',
     '/sc', 'onlogon', '/rl', 'highest', '/f'],
-    { stdio: 'ignore', windowsHide: true });
+    { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   log('开机自启任务已注册', 'Autostart task registered');
 
   log('服务启动中…', 'Starting service…');
   spawn('wscript.exe', [VBS_PATH],
-    { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    { detached: true, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }).unref();
 
   const cfg = loadConfig();
   for (let i = 0; i < 50; i++) {
@@ -547,28 +585,69 @@ async function install() {
 }
 
 // ============ 卸载 ============
+// 卸载 UI（2026-12-17 反馈）：全程进度窗逐步播报；收尾弹框只写一行"html-FileNest 卸载完成"，
+// 语言跟随用户配置的系统显示语言（CurrentUICulture），--fin-lang 可显式覆盖
+function resolveUiLang() {
+  const li = process.argv.indexOf('--fin-lang');
+  const v = (li >= 0 ? process.argv[li + 1] : '') || process.env.FIN_UI_LANG || '';
+  if (v === 'en') return 1;
+  if (v === 'zh') return 0;
+  try {
+    const r = runPS('[System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName');
+    return ((r.stdout || '').trim().toLowerCase() === 'zh') ? 0 : 1;
+  } catch { return 0; }
+}
+function uninstallUiStart() {
+  UI_LANG = resolveUiLang();
+  // 提权前后两级进程共用固定名步骤文件；--fin-ui-spawned=进度窗已由前置进程弹过，这里只追加不重置
+  if (process.argv.indexOf('--fin-ui-spawned') >= 0) {
+    UI_STEP_FILE = path.join(process.env.TEMP || process.env.TMP || '.', 'fn_inst_ui.txt');
+    return;
+  }
+  initUiStepFile();
+  spawnProgressWindow({
+    title: UI_LANG === 1 ? 'html-FileNest Uninstall' : 'html-FileNest 卸载向导',
+    subtitle: UI_LANG === 1 ? 'Uninstall' : '卸载',
+    doneTxt: UI_LANG === 1 ? 'Uninstall completed' : '卸载完成',
+    steps: 5
+  });
+}
 function doUninstall() {
-  if (!isAdmin()) { elevateSelf(['--uninstall']); return; }
-  spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: 'ignore', windowsHide: true });
-  spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: 'ignore', windowsHide: true });
+  if (!isAdmin()) {
+    uninstallUiStart();
+    elevateSelf(['--uninstall', '--fin-lang', UI_LANG === 1 ? 'en' : 'zh', '--fin-ui-spawned']);
+    return;
+  }
+  uninstallUiStart();
+  log('正在停止服务…', 'Stopping service…');
   const cfg = loadConfig();
   try {
     runPS("Get-NetTCPConnection -LocalPort " + cfg.ports.http + "," + cfg.ports.https +
       " -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | " +
       "ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }");
-  } catch (e) {}
+  } catch {}
+  log('正在移除开机自启任务…', 'Removing autostart task…');
+  spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+  spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+  log('正在清理证书与启动脚本…', 'Cleaning certificates and startup script…');
   try {
     runPS("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {$_.Subject -like '*" + CERT_CN + "*'} | " +
       "Remove-Item -Force -ErrorAction SilentlyContinue");
-  } catch (e) {}
+  } catch {}
   [VBS_PATH, PFX_PATH, CER_PATH].forEach(f => {
-    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (e) {}
+    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
   });
   // 界面文件随卸载清理（含历史遗留 index.html.bak），避免残留旧 UI 毒害下次安装
+  log('正在清理界面文件…', 'Cleaning UI files…');
   [path.join(INSTALL_DIR, 'index.html'), path.join(INSTALL_DIR, 'index.html.bak')].forEach(f => {
-    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (e) {}
+    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
   });
-  showMsg('卸载完成', 'html-FileNest.exe 本体仍在 ' + INSTALL_DIR + '，index.html 已清理', 'Information');
+  log('卸载完成', 'Uninstall completed');
+  if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch {} }
+  // 收尾弹框只写一行完成（2026-12-17 反馈：不写复杂说明，语言跟随用户配置）
+  runPS("Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('" +
+    (UI_LANG === 1 ? 'html-FileNest uninstalled' : 'html-FileNest 卸载完成') +
+    "', 'html-FileNest', 'OK', 'Information') | Out-Null");
 }
 
 // ============ 服务停止/重启（客户机运维入口） ============
@@ -623,9 +702,9 @@ function runServiceControl(alsoRelaunch) {
   ]));
   if (alsoRelaunch) {
     // 外力脚本自带"等响应->杀旧->等端口->拉起->验证重试"序列，调用方立即返回即可
-    spawn('wscript.exe', [vbs], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    spawn('wscript.exe', [vbs], { detached: true, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }).unref();
   } else {
-    spawnSync('cscript.exe', ['//Nologo', vbs], { stdio: 'ignore', windowsHide: true });
+    spawnSync('cscript.exe', ['//Nologo', vbs], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   }
 }
 
@@ -667,7 +746,7 @@ function isAllowedHostHeader(h) {
         if (String(it.address).toLowerCase() === host) return true;
       }
     }
-  } catch (e) {}
+  } catch {}
   return false;
 }
 // 请求来源是否服务机本机：回环（含 IPv4-mapped IPv6 归一化）+ 任一本网卡 IP。
@@ -683,7 +762,7 @@ function isLocalRequest(req) {
         if (String(it.address).toLowerCase() === a) return true;
       }
     }
-  } catch (e) {}
+  } catch {}
   return false;
 }
 
@@ -696,7 +775,7 @@ function firstLanIp() {
         if (it.family === 'IPv4' && !it.internal) return it.address;
       }
     }
-  } catch (e) {}
+  } catch {}
   return null;
 }
 function normalizeOrigin(o) {
@@ -731,13 +810,13 @@ function requestOriginAllowed(req) {
     // Host 由浏览器按目标 URL 生成（禁止头），跨站伪造不了，安全面不受影响。
     try {
       if (new URL(o).host.toLowerCase() === String(req.headers.host || '').toLowerCase()) return true;
-    } catch (e) {}
+    } catch {}
     const t = normalizeOrigin(o);
     if (!t) return false;
     const list = (loadConfig().security || {}).allowedOrigins;
     if (!Array.isArray(list) || list.length === 0) return false;
     let host = '';
-    try { host = new URL(t).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch (e) {}
+    try { host = new URL(t).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch {}
     return list.some(e => {
       const s = String(e || '').trim().toLowerCase();
       return !!s && (normalizeOrigin(s) === t || s === host);
@@ -775,11 +854,11 @@ function runServer() {
           outs.push(out);
           return pool.decode(warmSrc, out);
         })).then(() => {
-          try { fs.unlinkSync(warmSrc); } catch (e) {}
-          for (const o of outs) { try { fs.unlinkSync(o); } catch (e) {} }
+          try { fs.unlinkSync(warmSrc); } catch {}
+          for (const o of outs) { try { fs.unlinkSync(o); } catch {} }
         }).catch(() => {});
       }
-    } catch (e) {}
+    } catch {}
   }, 700);
   // ★ HTTP 监听失败必须退出：进程活着但端口不通的"半活"状态比死进程更糟——
   //   死进程能被计划任务/重启脚本拉起，半活僵尸会让服务永远隐身（重启后"再也进不去"）
@@ -896,7 +975,7 @@ function findUIFile() {
   for (const f of candidates) {
     try {
       if (fs.existsSync(f) && fs.statSync(f).isFile()) return f;
-    } catch (e) {}
+    } catch {}
   }
   return null;
 }
@@ -1218,12 +1297,12 @@ async function listShares(hostPath) {
   let killed = false;
   let failed = false;
   try {
-    const proc = Bun.spawn(['net', 'view', hostPath], { stdout: 'pipe', stderr: 'pipe' });
-    const killTimer = setTimeout(() => { killed = true; try { proc.kill(); } catch (e) {} }, 8000);
+    const proc = Bun.spawn(['net', 'view', hostPath], { windowsHide: true, stdout: 'pipe', stderr: 'pipe' });
+    const killTimer = setTimeout(() => { killed = true; try { proc.kill(); } catch {} }, 8000);
     stdout = decodeConsole(Buffer.from(await new Response(proc.stdout).arrayBuffer()));
     // net view 的错误文案（系统错误 53 等）走 stderr——漏读会把"不可达"吞成静默空列表
     // （2026-11-18 修：双击网络位置无反应的另一半真相）
-    try { stdout += '\n' + decodeConsole(Buffer.from(await new Response(proc.stderr).arrayBuffer())); } catch (e) {}
+    try { stdout += '\n' + decodeConsole(Buffer.from(await new Response(proc.stderr).arrayBuffer())); } catch {}
     await proc.exited;
     clearTimeout(killTimer);
   } catch (e) {
@@ -1316,7 +1395,8 @@ function getDriveMappingsSync() {
   const list = [];
   try {
     const r = Bun.spawnSync(['powershell', '-NoProfile', '-NonInteractive', '-Command',
-      "Get-SmbMapping | ForEach-Object { Write-Output ($_.LocalPath + '|' + $_.RemotePath) }"]);
+      "Get-SmbMapping | ForEach-Object { Write-Output ($_.LocalPath + '|' + $_.RemotePath) }"],
+      { windowsHide: true });
     const out = String(r.stdout || '');
     for (const line of out.split(/\r?\n/)) {
       const i = line.indexOf('|');
@@ -1325,7 +1405,7 @@ function getDriveMappingsSync() {
       const remote = line.slice(i + 1).trim().replace(/[\\\/]+$/, '').toLowerCase();
       if (/^[a-z]:$/.test(local) && remote.startsWith('\\\\')) list.push({ local, remote });
     }
-  } catch (e) {}
+  } catch {}
   _driveMap = { at: Date.now(), list };
   return list;
 }
@@ -1399,7 +1479,7 @@ function resolveAllowedPath(pathStr, cfg, opts) {
         if (matchAnyRoot(real, src.roots)) { noteNetHost(real); return real; }
       }
     }
-  } catch (e) {}
+  } catch {}
   const rootPeek = [];
   for (const name of Object.keys(cfg.sources)) {
     const src = cfg.sources[name];
@@ -1445,7 +1525,7 @@ function listDrives(res) {
   const drives = [];
   for (let c = 65; c <= 90; c++) {
     const d = String.fromCharCode(c) + ':\\';
-    try { fs.accessSync(d); drives.push(d); } catch (e) {}
+    try { fs.accessSync(d); drives.push(d); } catch {}
   }
   listNetShares().then(net => sendJson(res, 200, { ok: true, drives, net }))
     .catch(() => sendJson(res, 200, { ok: true, drives, net: [] }));
@@ -1464,9 +1544,9 @@ let netCache = null, netCacheAt = 0;
 async function runTool(args, timeoutMs) {
   // 返回解码后 stdout；超时强杀/进程失败/非零退出 = null（该源失败，不等于"确实没有条目"）
   try {
-    const proc = Bun.spawn(args, { stdout: 'pipe', stderr: 'ignore' });
+    const proc = Bun.spawn(args, { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
     let killed = false;
-    const killTimer = setTimeout(() => { killed = true; try { proc.kill(); } catch (e) {} }, timeoutMs);
+    const killTimer = setTimeout(() => { killed = true; try { proc.kill(); } catch {} }, timeoutMs);
     const out = await new Response(proc.stdout).text();
     const code = await proc.exited;
     clearTimeout(killTimer);
@@ -1507,7 +1587,7 @@ function parseRegMounts(text, prefix) {
       try {
         const s = Buffer.from(name, 'hex').toString('utf16le');
         if (s.startsWith('\\\\')) p = s;
-      } catch (e) {}
+      } catch {}
     }
     if (p) out.push({ path: p, letter: null });
   }
@@ -1560,7 +1640,7 @@ function appNetEntries() {
       for (const r of (src.roots || [])) add(r);
     }
     for (const f of loadFavorites()) add(typeof f === 'string' ? f : f && f.path);
-  } catch (e) {}
+  } catch {}
   return out;
 }
 async function refreshNetShares() {
@@ -1753,7 +1833,7 @@ function persistDirtyDir(dir) {
   try {
     db.query('CREATE TABLE IF NOT EXISTS dirty_dirs(path TEXT PRIMARY KEY COLLATE NOCASE);').run();
     db.query('INSERT OR IGNORE INTO dirty_dirs(path) VALUES(?)').run(dir);
-  } catch (e) {}
+  } catch {}
 }
 function flushIndexBatch() {
   _flushTimer = null;
@@ -1790,7 +1870,7 @@ function recoverDirtyDirs() {
     for (const r of rows) indexInvalidate(r.path);
     db.query('DELETE FROM dirty_dirs').run();
     if (rows.length) log('index recovery: invalidated ' + rows.length + ' dirty dirs after restart');
-  } catch (e) {}
+  } catch {}
 }
 
 // —— 增量扫描（2026-12-15 性能改造）：fs.watch 目录事件 + debounce 批量 rescan 替代全量轮询；
@@ -1810,7 +1890,7 @@ function watchDir(dir) {
   if (_watchers.size > WATCH_MAX) {
     let oldest = null;
     for (const [d, ent] of _watchers) if (!oldest || ent.lastUsed < _watchers.get(oldest).lastUsed) oldest = d;
-    if (oldest) { try { _watchers.get(oldest).watcher.close(); } catch (e) {} _watchers.delete(oldest); }
+    if (oldest) { try { _watchers.get(oldest).watcher.close(); } catch {} _watchers.delete(oldest); }
   }
 }
 function markRescan(dir) {
@@ -1835,10 +1915,10 @@ async function flushRescans() {
             size: st.size, mtime: st.mtimeMs,
             ext: (path.win32.extname(ent.name) || '').toLowerCase()
           });
-        } catch (e) {}
+        } catch {}
       });
       writeDirIndex(dir, items);   // 目录级全量替换（写库+清 overlay）
-    } catch (e) {}
+    } catch {}
   }
 }
 // 低频对账：watch 丢事件的慢性漂移兜底（启动后 5 分钟起，每 5 分钟一轮局部 rescan）
@@ -1869,7 +1949,7 @@ function indexMove(src, dst) {
   try {
     const st = fs.statSync(dst);
     indexRowUpsert(path.win32.dirname(dst), path.win32.basename(dst), st.isDirectory() ? 'dir' : 'file', st.size, st.mtimeMs);
-  } catch (e) {}
+  } catch {}
 }
 function indexWrite(full) {
   // 新建/上传/复制/恢复落成后：按磁盘现状写自己一行；目录先做子树失效（防旧残留）
@@ -1878,7 +1958,7 @@ function indexWrite(full) {
     const isDir = st.isDirectory();
     if (isDir) indexInvalidate(full);
     indexRowUpsert(path.win32.dirname(full), path.win32.basename(full), isDir ? 'dir' : 'file', st.size, st.mtimeMs);
-  } catch (e) {}
+  } catch {}
 }
 
 // 源头定序（2026-11-16）：目录优先固定（不随方向翻转），语义与前端 sortItems 一致；
@@ -1903,7 +1983,7 @@ function expandScanRoots(cfg) {
     if (r === '*') {
       for (let c = 65; c <= 90; c++) {
         const d = String.fromCharCode(c) + ':\\';
-        try { fs.accessSync(d); out.push(d); } catch (e) {}
+        try { fs.accessSync(d); out.push(d); } catch {}
       }
     } else out.push(r);
   }
@@ -1953,13 +2033,13 @@ async function startGlobalScan(cfg) {
             it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
             it.size = s.size;
             it.mtime = s.mtimeMs;
-          } catch (e) {}
+          } catch {}
         }
       })());
     }
     await Promise.all(workers);
     if (_scanStopped) { log('global scan aborted: ' + ndir + ' dirs'); return; }
-    try { writeDirIndex(dir, items); } catch (e) {}
+    try { writeDirIndex(dir, items); } catch {}
     ndir++; nfile += items.length;
     if ((ndir % 200) === 0) log('global scan: ' + ndir + ' dirs, ' + nfile + ' files');
     await sleep(0);   // 让出事件循环：前台请求永远优先
@@ -2007,7 +2087,7 @@ async function listDir(req, res, q, cfg) {
         sendJson(res, 200, { ok: true, path: dir, fromDb: true, items });
         return;
       }
-    } catch (e) {}
+    } catch {}
   }
   const st = await fs.promises.stat(dir);
   if (!st.isDirectory()) throw new Error('not a directory');
@@ -2018,7 +2098,7 @@ async function listDir(req, res, q, cfg) {
   // 免逐条目 realpathSync（万级目录曾因此每条 0.12ms，2026-11-15 修）
   let realDir = '';
   if ((cfg.deniedPaths || []).length) {
-    try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch (e) {}
+    try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch {}
   }
   let _n = 0;
   for (const ent of ents) {
@@ -2075,7 +2155,7 @@ async function listDir(req, res, q, cfg) {
   // "响应即已入库"语义原子；单目录批量事务毫秒级，不构成塞车。
   // fast 骨架（size/mtime 未 stat）不落库——防占位值污染索引（2026-11-18），
   // 补齐阶段的全量请求会把完整数据落库
-  if (!fast) { try { writeDirIndex(dir, items); } catch (e) {} }
+  if (!fast) { try { writeDirIndex(dir, items); } catch {} }
   sendJson(res, 200, { ok: true, path: dir, fast, items });
 }
 
@@ -2790,7 +2870,7 @@ function readHead(file, n) {
     const buf = Buffer.alloc(n);
     const got = fs.readSync(fd, buf, 0, n, 0);
     return buf.subarray(0, got);
-  } finally { try { fs.closeSync(fd); } catch (e) {} }
+  } finally { try { fs.closeSync(fd); } catch {} }
 }
 
 function readTail(file, n, size) {
@@ -2799,7 +2879,7 @@ function readTail(file, n, size) {
     const buf = Buffer.alloc(n);
     const got = fs.readSync(fd, buf, 0, n, Math.max(0, size - n));
     return buf.subarray(0, got);
-  } finally { try { fs.closeSync(fd); } catch (e) {} }
+  } finally { try { fs.closeSync(fd); } catch {} }
 }
 
 // EPSI ASCII 预览（Adobe TN 5002 / Ghostscript ps2epsi 生成器同源语义）：
@@ -2898,7 +2978,7 @@ function extractEpsTiff(head, file) {
         const n = fs.readSync(fd, b, 0, len, off);
         fs.closeSync(fd);
         if (n === len) tif = b;
-      } catch (e) {}
+      } catch {}
     }
     if (!tif) continue;
     const sig = tif.subarray(0, 4);
@@ -2946,7 +3026,7 @@ function extractPsdRawThumb(buf) {
       offset += dataSize;
       if (dataSize % 2 !== 0) offset++;
     }
-  } catch (e) {}
+  } catch {}
   return null;
 }
 
@@ -3129,9 +3209,9 @@ async function gdiFallback(srcFile, outFile, edge) {
     '$dst.Dispose()'
   ].join('\n');
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand',
       Buffer.from(ps, 'utf16le').toString('base64')], { stdout: 'ignore', stderr: 'ignore' });
-    const killTimer = setTimeout(() => { try { proc.kill(); } catch (e) {} }, 15000);
+    const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, 15000);
     const code = await proc.exited;
     clearTimeout(killTimer);
     return code === 0 && fs.existsSync(outFile);
@@ -3171,9 +3251,9 @@ async function pdfFallback(srcFile, outPng) {
     'exit 0'
   ].join('\n');
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand',
       Buffer.from(ps, 'utf16le').toString('base64')], { stdout: 'ignore', stderr: 'ignore' });
-    const killTimer = setTimeout(() => { try { proc.kill(); } catch (e) {} }, 20000);
+    const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, 20000);
     const code = await proc.exited;
     clearTimeout(killTimer);
     if (code !== 0 || !fs.existsSync(outPng)) return false;
@@ -3260,12 +3340,12 @@ async function gsFallback(srcFile, outPng, targetEdge) {
       const w = Math.max(1, +m[3] - +m[1]), h = Math.max(1, +m[4] - +m[2]);
       r = Math.min(600, Math.max(36, Math.round(72 * (targetEdge || 1200) / Math.max(w, h))));
     }
-  } catch (e) {}
+  } catch {}
   try {
     const proc = Bun.spawn([exe, '-dSAFER', '-dNOPAUSE', '-dBATCH', '-dEPSCrop', '-sDEVICE=png16m',
       '-dGraphicsAlphaBits=4', '-dTextAlphaBits=4', '-r' + r, '-sOutputFile=' + outPng, String(srcFile)],
       { stdout: 'ignore', stderr: 'ignore', windowsHide: true });
-    const killTimer = setTimeout(() => { try { proc.kill(); } catch (e) {} }, 30000);
+    const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, 30000);
     const code = await proc.exited;
     clearTimeout(killTimer);
     if (code !== 0 || !fs.existsSync(outPng)) return false;
@@ -3343,7 +3423,7 @@ async function thumbFile(res, q, cfg) {
             if (ok) return sendImageFile(res, outFile, 'image/jpeg');
           }
         }
-      } catch (e) {}
+      } catch {}
     }
     return sendJson(res, 404, { ok: false, error: 'no embedded thumbnail' });
   }
@@ -3357,7 +3437,7 @@ async function thumbFile(res, q, cfg) {
       const tifTmp = path.join(tdir, key + '.tif');
       fs.writeFileSync(tifTmp, tif);
       const ok = await gdiThumb(tifTmp, outFile);
-      try { fs.unlinkSync(tifTmp); } catch (e) {}
+      try { fs.unlinkSync(tifTmp); } catch {}
       if (ok) return sendImageFile(res, outFile, 'image/jpeg');
     }
     let scanBufs;
@@ -3394,7 +3474,7 @@ async function thumbFile(res, q, cfg) {
       if (await pdfFallback(file, pdfTmp)) {
         ok = await gdiThumb(pdfTmp, outFile);
       }
-      try { fs.unlinkSync(pdfTmp); } catch (e) {}
+      try { fs.unlinkSync(pdfTmp); } catch {}
       if (ok) return sendImageFile(res, outFile, 'image/jpeg');
     }
     // 六级：%!PS 纯 PostScript → Ghostscript 渲染（AGPL 独立进程；无 gs 维持 404）
@@ -3404,7 +3484,7 @@ async function thumbFile(res, q, cfg) {
       if (await gsFallback(file, gsTmp, 512)) {
         ok = await gdiThumb(gsTmp, outFile);
       }
-      try { fs.unlinkSync(gsTmp); } catch (e) {}
+      try { fs.unlinkSync(gsTmp); } catch {}
       if (ok) return sendImageFile(res, outFile, 'image/jpeg');
     }
     return sendJson(res, 404, { ok: false, error: 'no embedded preview' });
@@ -3514,8 +3594,8 @@ async function officePreview(res, q, cfg) {
       try {
         fs.writeFileSync(srcTmp, bytes);
         if (await gdiThumb(srcTmp, pvJpg, 1024) && fs.existsSync(pvJpg)) return fs.readFileSync(pvJpg);
-      } catch (e) {}
-      try { fs.unlinkSync(srcTmp); } catch (e) {}
+      } catch {}
+      try { fs.unlinkSync(srcTmp); } catch {}
       return null;
     };
     let pv = null;
@@ -3545,7 +3625,7 @@ async function officePreview(res, q, cfg) {
             const rr = rawThumbToRgba(raw);
             try {
               if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, pvJpg, 1024) && fs.existsSync(pvJpg)) pv = fs.readFileSync(pvJpg);
-            } catch (e) {}
+            } catch {}
           }
         }
       }
@@ -3558,7 +3638,7 @@ async function officePreview(res, q, cfg) {
         if (epsi) {
           try {
             if (await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, pvJpg, 1024) && fs.existsSync(pvJpg)) pv = fs.readFileSync(pvJpg);
-          } catch (e) {}
+          } catch {}
         }
       }
     }
@@ -3573,9 +3653,9 @@ async function officePreview(res, q, cfg) {
         fs.writeFileSync(gsSrc, buf);
         ok = await gsFallback(gsSrc, gsTmp, 1200);
         if (ok) ok = await gdiThumb(gsTmp, pvJpg, 1024);
-      } catch (e) {}
-      try { fs.unlinkSync(gsSrc); } catch (e) {}
-      try { fs.unlinkSync(gsTmp); } catch (e) {}
+      } catch {}
+      try { fs.unlinkSync(gsSrc); } catch {}
+      try { fs.unlinkSync(gsTmp); } catch {}
       if (ok && fs.existsSync(pvJpg)) { pv = fs.readFileSync(pvJpg); return showPv(); }
       return sendJson(res, 200, { ok: true, type: 'fallback', message: (ext === '.eps' ? 'PostScript 格式 EPS 文件，需用 Illustrator 打开' : 'PostScript 格式 AI 文件，需用 Illustrator 打开'), ext });
     }
@@ -3599,7 +3679,7 @@ async function officePreview(res, q, cfg) {
       try {
         if (!fs.existsSync(out2)) await gdiThumbRgba(rr.rgba, rr.w, rr.h, out2, 1024);
         if (fs.existsSync(out2)) return sendJson(res, 200, { ok: true, type: 'image', dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(out2).toString('base64'), ext });
-      } catch (e) {}
+      } catch {}
     }
     // 复合图像兜底（PSD/PSB 合成层；PSB 已适配 8 字节层区长度 + 4 字节 RLE 行长）
     const composite = extractPsdComposite(buf);
@@ -3630,8 +3710,8 @@ async function officePreview(res, q, cfg) {
       try {
         fs.writeFileSync(srcTmp, buf);
         await gdiThumb(srcTmp, pvJpg3, 1024);
-      } catch (e) {}
-      try { fs.unlinkSync(srcTmp); } catch (e) {}
+      } catch {}
+      try { fs.unlinkSync(srcTmp); } catch {}
     }
     if (fs.existsSync(pvJpg3)) {
       return sendJson(res, 200, {
@@ -3826,7 +3906,7 @@ async function createViaShellNewCommand(commandLine, fullPath) {
     const argv = parseCommandLine(expandEnvVars(commandLine))
       .map(a => /%1/i.test(a) ? a.replace(/%1/gi, fullPath) : a);
     if (argv.length && argv[0]) {
-      Bun.spawn([argv[0], ...argv.slice(1)], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+      Bun.spawn([argv[0], ...argv.slice(1)], { windowsHide: true, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
     }
   } catch (e) { /* 启动失败走兜底 */ }
   for (let i = 0; i < 30; i++) {   // 等命令把文件建出来（最多 3 秒）
@@ -3846,7 +3926,7 @@ async function createShortcutLnk(fullPath, target) {
     + "$sc.TargetPath='" + esc(target) + "'\n"
     + "$sc.Save()";
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
     { stdout: 'ignore', stderr: 'ignore' });
   await proc.exited;
   if (!fs.existsSync(fullPath)) throw new Error('shortcut create failed');
@@ -3996,8 +4076,8 @@ async function resolveShortcutTarget(lnkPath) {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   let out = '';
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-      { stdout: 'pipe', stderr: 'ignore' });
+    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
     out = await new Response(proc.stdout).text();
     await proc.exited;
   } catch {}
@@ -4041,7 +4121,7 @@ async function comShortcutTargetCscript(lnkPath) {
   try {
     const vf = path.join(os.tmpdir(), 'fin_lnk_' + crypto.randomBytes(6).toString('hex') + '.vbs');
     fs.writeFileSync(vf, 'Set w=CreateObject("WScript.Shell")\nSet s=w.CreateShortcut(WScript.Arguments(0))\nWScript.Echo s.TargetPath\n');
-    const proc = Bun.spawn(['cscript', '//Nologo', vf, lnkPath], { stdout: 'pipe', stderr: 'ignore' });
+    const proc = Bun.spawn(['cscript', '//Nologo', vf, lnkPath], { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
     const out = await new Response(proc.stdout).text();
     await proc.exited;
     try { fs.unlinkSync(vf); } catch {}
@@ -4210,8 +4290,8 @@ function hiconToRgba(F, hIcon) {
     }
     return { rgba, w, h };
   } finally {
-    try { if (hbmColor) F.gdi.DeleteObject(hbmColor); } catch (e) {}
-    try { if (hbmMask) F.gdi.DeleteObject(hbmMask); } catch (e) {}
+    try { if (hbmColor) F.gdi.DeleteObject(hbmColor); } catch {}
+    try { if (hbmMask) F.gdi.DeleteObject(hbmMask); } catch {}
   }
 }
 
@@ -4245,7 +4325,7 @@ function ffiIconPng(targetPath, outFile) {
   } catch (e) {
     return false;
   } finally {
-    try { if (hIcon && F) F.user.DestroyIcon(hIcon); } catch (e) {}
+    try { if (hIcon && F) F.user.DestroyIcon(hIcon); } catch {}
   }
 }
 
@@ -4277,7 +4357,7 @@ function gdiplusFfi() {
   const token = Buffer.alloc(8);
   if (syms.GdiplusStartup(token, input, 0n) !== 0) throw new Error('GdiplusStartup failed');
   _gdiplusFfi = { syms, token: token.readBigUInt64LE(0) };
-  process.on('exit', () => { try { syms.GdiplusShutdown(_gdiplusFfi.token); } catch (e) {} });
+  process.on('exit', () => { try { syms.GdiplusShutdown(_gdiplusFfi.token); } catch {} });
   return _gdiplusFfi;
 }
 
@@ -4340,7 +4420,7 @@ function gdiFfiThumb(srcFile, outFile, edge) {
   } catch (e) {
     return false;
   } finally {
-    try { if (img && G) G.syms.GdipDisposeImage(img); } catch (e) {}
+    try { if (img && G) G.syms.GdipDisposeImage(img); } catch {}
   }
 }
 
@@ -4437,7 +4517,7 @@ function decodeThumb(srcFile, outFile, edge) {
   } catch (e) {
     return false;
   } finally {
-    try { if (img && S) S.GdipDisposeImage(img); } catch (e) {}
+    try { if (img && S) S.GdipDisposeImage(img); } catch {}
   }
 }
 parentPort.on('message', (m) => {
@@ -4496,7 +4576,7 @@ function thumbPool() {
         for (const [id, job] of [...pending]) {
           if (job.slot === slot) settle(id, false);
         }
-        try { w.terminate(); } catch (e) {}
+        try { w.terminate(); } catch {}
         slot.fails = (slot.fails || 0) + 1;
         if (_thumbPoolState && slot.fails <= 2) {
           try { makeWorker(slot); } catch (e) { slot.w = null; }
@@ -4576,7 +4656,7 @@ async function shortcutIconOp(res, lnkPath, cfg) {
     + "Save-IconPng $hIcon '" + esc(outFile) + "'\n"
     + "[ShellIco]::DestroyIcon($hIcon) | Out-Null";
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
     { stdout: 'ignore', stderr: 'ignore' });
   await proc.exited;
   if (fs.existsSync(outFile)) return sendImageFile(res, outFile, 'image/png');
@@ -4861,7 +4941,7 @@ $out | ConvertTo-Json -Compress
 
 async function queryShellNewTypes() {
   const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-Command', SHELLNEW_QUERY_PS],
-    { stdout: 'pipe', stderr: 'ignore' });
+    { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
   const out = await new Response(proc.stdout).text();
   await proc.exited;
   let arr = [];
@@ -5113,7 +5193,7 @@ async function searchOp(req, res, q, cfg) {
     // 父目录真实路径每层解析一次，免逐条目 realpathSync（同 listDir，2026-11-15 修）
     let realDir = '';
     if ((cfg.deniedPaths || []).length) {
-      try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch (e) {}
+      try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch {}
     }
     for (const ent of entries) {
       if (results.length >= LIMIT) return;
@@ -5209,7 +5289,7 @@ async function extractAllOp(res, data, cfg) {
       const stubRes = { writeHead() {}, end(body) { captured = body; } };
       await extractAllImpl(stubRes, data, cfg);
       if (captured) {
-        try { const r = JSON.parse(captured); if (!r.ok) job.failList.push(r); } catch (e) {}
+        try { const r = JSON.parse(captured); if (!r.ok) job.failList.push(r); } catch {}
       }
     });
     return sendJob(res, job, mode.note);
@@ -5313,7 +5393,7 @@ async function mvOp(res, data, cfg) {
   try {
     const dstSt = await fs.promises.stat(dst);
     if (dstSt.isDirectory()) dst = path.win32.join(dst, path.win32.basename(src));
-  } catch (e) {}
+  } catch {}
   const st = await fs.promises.stat(src);
   if (!st.isDirectory()) {
     const extCheck = checkExtension(dst, cfg);
@@ -5363,7 +5443,7 @@ async function cpOp(res, data, cfg) {
   try {
     const dstSt = await fs.promises.stat(dst);
     if (dstSt.isDirectory()) dst = path.win32.join(dst, path.win32.basename(src));
-  } catch (e) {}
+  } catch {}
   if (path.win32.normalize(src).toLowerCase() === path.win32.normalize(dst).toLowerCase()) {
     throw new Error('source and destination are the same');
   }
@@ -5445,7 +5525,7 @@ async function verifyCopyComplete(src, dst) {
         const f = path.win32.join(d, ent.name);
         if (ent.isSymbolicLink()) continue;
         if (ent.isDirectory()) await walk(f);
-        else { n++; try { bytes += (await fs.promises.stat(f)).size; } catch (e) {} }
+        else { n++; try { bytes += (await fs.promises.stat(f)).size; } catch {} }
       }
     };
     await walk(p);
@@ -5484,13 +5564,13 @@ async function copyRecursive(src, dst, cfg, abortSig) {
       e.failures = errs.map(x => ({ name: x.item && x.item.name, error: String(x.error && x.error.message || x.error) }));
       throw e;
     }
-    try { await fs.promises.utimes(dst, st.atime, st.mtime); } catch (e) {}
+    try { await fs.promises.utimes(dst, st.atime, st.mtime); } catch {}
   } else if (st.isFile()) {
     await fs.promises.copyFile(src, dst);
     try {
       await fs.promises.utimes(dst, st.atime, st.mtime);
       await fs.promises.chmod(dst, st.mode & 0o777);
-    } catch (e) {}
+    } catch {}
   }
 }
 
@@ -5507,12 +5587,12 @@ async function writeFileOp(res, data, cfg) {
 // explorer.exe 参数数组传递，不经任何 shell 解释（防命令注入；勿改回 cmd /c start）
 function openWithSystem(targetPath) {
   const child = spawn('explorer.exe', [targetPath], {
-    windowsHide: true, detached: true, stdio: 'ignore'
+    windowsHide: true, detached: true, stdio: ['ignore', 'ignore', 'ignore']
   });
   child.on('error', () => {
     try {
       spawn('rundll32.exe', ['url.dll,FileProtocolHandler', targetPath], {
-        windowsHide: true, detached: true, stdio: 'ignore'
+        windowsHide: true, detached: true, stdio: ['ignore', 'ignore', 'ignore']
       }).unref();
     } catch (_) {}
   });
@@ -5663,13 +5743,13 @@ async function handleFileOp(op, q, res, cfg) {
 
     try {
       const child = spawn('explorer.exe', [localPath], {
-        windowsHide: true, detached: true, stdio: 'ignore'
+        windowsHide: true, detached: true, stdio: ['ignore', 'ignore', 'ignore']
       });
       child.on('error', (err) => {
         log('explorer 失败，降级 rundll32: ' + err.message);
         try {
           const child2 = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', localPath], {
-            windowsHide: true, detached: true, stdio: 'ignore'
+            windowsHide: true, detached: true, stdio: ['ignore', 'ignore', 'ignore']
           });
           child2.on('error', () => reply({ ok: false, error: '系统拒绝执行打开命令' }));
           child2.unref();
@@ -5695,7 +5775,7 @@ async function handleFileOp(op, q, res, cfg) {
         ? [path.win32.dirname(localPath)]
         : ['/select,', localPath];
       spawn('explorer.exe', sel,
-        { windowsHide: false, detached: true, stdio: 'ignore' }).unref();
+        { windowsHide: false, detached: true, stdio: ['ignore', 'ignore', 'ignore'] }).unref();
       return sendJson(res, 200, { ok: true });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: 'reveal failed: ' + e.message });
@@ -5706,7 +5786,7 @@ async function handleFileOp(op, q, res, cfg) {
     try {
       const folderPath = path.win32.dirname(localPath);
       spawn('explorer.exe', [folderPath],
-        { windowsHide: false, detached: true, stdio: 'ignore' }).unref();
+        { windowsHide: false, detached: true, stdio: ['ignore', 'ignore', 'ignore'] }).unref();
       return sendJson(res, 200, { ok: true, folder: folderPath });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: 'open folder failed: ' + e.message });
@@ -5859,7 +5939,7 @@ async function downloadToCache(target, cfg) {
   if (fs.existsSync(fpath)) {
     const st = fs.statSync(fpath);
     if ((Date.now() - st.mtimeMs) / 3600000 < cfg.cacheMaxAgeHours) {
-      try { fs.utimesSync(fpath, new Date(), new Date()); } catch (e) {}
+      try { fs.utimesSync(fpath, new Date(), new Date()); } catch {}
       return fpath;
     }
   }
@@ -5922,11 +6002,11 @@ async function cleanupCache(force) {
         if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) {
           if (depth < 8) sweep(full, depth + 1);
-          try { if (fs.readdirSync(full).length === 0) fs.rmdirSync(full); } catch (e) {}
+          try { if (fs.readdirSync(full).length === 0) fs.rmdirSync(full); } catch {}
         } else if (st.isFile() && (force || now - st.mtimeMs > maxMs)) {
           fs.unlinkSync(full);
         }
-      } catch (e) {}
+      } catch {}
     }
   };
   sweep(cfg.cacheDir, 0);
@@ -5988,7 +6068,7 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 function isAdmin() {
-  return spawnSync('net', ['session'], { stdio: 'ignore', windowsHide: true }).status === 0;
+  return spawnSync('net', ['session'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }).status === 0;
 }
 function elevateSelf(args) {
   const exe = process.execPath.replace(/'/g, "''");
@@ -5996,12 +6076,20 @@ function elevateSelf(args) {
   if (args && args.length) {
     ps += ' -ArgumentList ' + args.map(a => "'" + a.replace(/'/g, "''") + "'").join(',');
   }
-  ps += ' -Verb RunAs';
+  ps += ' -Verb RunAs; Write-Output \'OK\'' + ' } catch { Write-Output \'FAIL\' }';
+  ps = 'try { ' + ps;
+  let ok = false;
   try {
-    spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-      '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
-      { stdio: 'ignore', windowsHide: true });
-  } catch (e) {}
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+      '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
+      { encoding: 'utf8', windowsHide: true });
+    ok = (r.stdout || '').includes('OK');
+  } catch {}
+  if (!ok) {
+    // UAC 取消/静默失败：给明确反馈，不再无声退出（2026-12-16 反馈实证修复）
+    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: elevation cancelled\n'); } catch {} }
+    try { showMsg(APP_NAME + ' 安装', '需要管理员权限。请右键安装包，选择“以管理员身份运行”。', 'Warning'); } catch (e2) {}
+  }
   process.exit(0);
 }
 function makeCert() {
@@ -6023,25 +6111,19 @@ try {
 }
 function runPS(script) {
   return spawnSync('powershell',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand',
      Buffer.from(script, 'utf16le').toString('base64')],
     { encoding: 'utf8', windowsHide: true });
 }
 function showMsg(title, msg, icon) {
-  const ps = `
-Add-Type -AssemblyName PresentationFramework
-[System.Windows.MessageBox]::Show(
-  '${msg.replace(/'/g, "''")}',
-  '${title.replace(/'/g, "''")}',
-  'OK',
-  '${icon || 'Information'}'
-) | Out-Null
-`;
-  try { runPS(ps); } catch (e) {}
+  const t = String(title).replace(/'/g, "''");
+  const m = (t + "\n\n" + String(msg)).replace(/'/g, "''").replace(/\r?\n/g, "' + [char]10 + '");
+  const ic = icon === 'Error' ? 'Error' : (icon === 'Warning' ? 'Warning' : 'Information');
+  runPS("Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('" + m + "', '" + t + "', 'OK', '" + ic + "') | Out-Null");
 }
 function taskExists(name) {
   return spawnSync('schtasks', ['/query', '/tn', name],
-    { stdio: 'ignore', windowsHide: true }).status === 0;
+    { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }).status === 0;
 }
 function portOpen(port) {
   return new Promise(resolve => {
@@ -6059,8 +6141,8 @@ let UI_LANG = 0;
 let UI_STEP_FILE = null;
 function log(s, sEn) {
   const out = (UI_LANG === 1 && sEn) ? sEn : s;
-  try { console.log('[html-FileNest] ' + out); } catch (e) {}
-  if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, out + '\n'); } catch (e) {} }
+  try { console.log('[html-FileNest] ' + out); } catch {}
+  if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, out + '\n'); } catch {} }
 }
 
 // ============ UI 页面 ============
@@ -6075,9 +6157,9 @@ function sharePsQuote(s) { return String(s).replace(/'/g, "''"); }
 // PowerShell 执行（EncodedCommand 免引号注入 + -STA 剪贴板要求 + 超时强杀，gdiFallback 同款纪律）
 async function sharePsRun(script, timeoutMs) {
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand',
-      Buffer.from(script, 'utf16le').toString('base64')], { stdout: 'pipe', stderr: 'ignore' });
-    const killTimer = setTimeout(() => { try { proc.kill(); } catch (e) {} }, timeoutMs || 15000);
+    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
+    const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, timeoutMs || 15000);
     const out = await new Response(proc.stdout).text();
     const code = await proc.exited;
     clearTimeout(killTimer);
@@ -6140,7 +6222,7 @@ function loadUpdateMeta() {
   try { return JSON.parse(fs.readFileSync(updateStatePath(), 'utf8')) || {}; } catch (e) { return {}; }
 }
 function saveUpdateMeta(obj) {
-  try { fs.writeFileSync(updateStatePath(), JSON.stringify(obj, null, 2), 'utf8'); } catch (e) {}
+  try { fs.writeFileSync(updateStatePath(), JSON.stringify(obj, null, 2), 'utf8'); } catch {}
 }
 // 四段点分版本比较；tag 可带 v 前缀
 function compareVer(a, b) {
@@ -6220,13 +6302,13 @@ function sweepStaleUpdateDirs() {
       const full = path.join(root, d);
       try {
         if (Date.now() - fs.statSync(full).mtimeMs > 3600000) fs.rmSync(full, { recursive: true, force: true });
-      } catch (e) {}
+      } catch {}
     }
-  } catch (e) {}
+  } catch {}
 }
 function startUpdateCheckLoop() {
   setTimeout(() => {
-    try { sweepStaleUpdateDirs(); } catch (e) {}
+    try { sweepStaleUpdateDirs(); } catch {}
     checkForUpdate(false).catch(() => {});
   }, 30000);
   setInterval(() => { checkForUpdate(false).catch(() => {}); }, 4 * 3600000).unref();
@@ -6259,7 +6341,7 @@ async function verifyStaged(file) {
       const rr = await fetch(_upd.sha256Url, { headers: { 'User-Agent': 'html-FileNest' } });
       const m = String(await rr.text()).match(/([a-f0-9]{64})/i);
       if (m) want = m[1].toLowerCase();
-    } catch (e) {}
+    } catch {}
   }
   if (want) {
     if (want !== _upd.dlSha256) throw new Error('sha256 mismatch');
@@ -6336,11 +6418,11 @@ function updateInstall() {
   const applierEnv = Object.assign({}, process.env, { FIN_SILENT: '1' });
   if (spec.sandbox) applierEnv.FIN_INSTALL_DIR = spec.installDir;
   spawn(applier, ['--apply-update', JSON.stringify(spec)],
-    { detached: true, stdio: 'ignore', windowsHide: true, env: applierEnv }).unref();
+    { detached: true, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, env: applierEnv }).unref();
   _upd.state = 'installing';
   saveUpdateMeta(Object.assign(loadUpdateMeta(), { result: 'installing', to: spec.ver, at: Date.now() }));
   log('update: install handed to applier, service exiting');
-  setTimeout(() => { try { process.exit(0); } catch (e) {} }, 1500);
+  setTimeout(() => { try { process.exit(0); } catch {} }, 1500);
   return updSnapshot();
 }
 
@@ -6354,7 +6436,7 @@ $ErrorActionPreference='SilentlyContinue'
 Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq ${Number(pid) | 0} -and $_.Name -eq 'powershell.exe' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Stop-Process -Id ${Number(pid) | 0} -Force -ErrorAction SilentlyContinue
 `;
-  try { runPS(ps); } catch (e) {}
+  try { runPS(ps); } catch {}
 }
 function killByExePath(exe) {
   // 失败路径清场：只杀从 spec.target 路径启动的进程（半活新服务），不按名扫
@@ -6362,7 +6444,7 @@ function killByExePath(exe) {
 $ErrorActionPreference='SilentlyContinue'
 Get-CimInstance Win32_Process -Filter "Name='html-FileNest.exe'" | Where-Object { $_.ExecutablePath -ieq '${String(exe).replace(/'/g, "''")}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 `;
-  try { runPS(ps); } catch (e) {}
+  try { runPS(ps); } catch {}
 }
 function pingPort(port, timeoutMs) {
   return new Promise(resolve => {
@@ -6399,8 +6481,8 @@ async function applyUpdateMain(spec) {
   fs.mkdirSync(bakDir, { recursive: true });
   const prevExe = path.join(bakDir, 'prev.exe'), prevUi = path.join(bakDir, 'prev_ui.html');
   let haveExe = false, haveUi = false;
-  try { if (fs.existsSync(spec.target)) { fs.copyFileSync(spec.target, prevExe); haveExe = true; } } catch (e) {}
-  try { if (fs.existsSync(spec.ui)) { fs.copyFileSync(spec.ui, prevUi); haveUi = true; } } catch (e) {}
+  try { if (fs.existsSync(spec.target)) { fs.copyFileSync(spec.target, prevExe); haveExe = true; } } catch {}
+  try { if (fs.existsSync(spec.ui)) { fs.copyFileSync(spec.ui, prevUi); haveUi = true; } } catch {}
   // 4) 换手续：新版 exe 裸跑 doAuto 全新替换（keep 白名单保用户数据/证书/索引）。
   //    FIN_SILENT=1 供未来版本跳过"部署成功"弹框；旧版（如 v2.5.0.0）不认它会弹一次框，
   //    健康检查通过后由 killTree 收掉，全程零手动。
@@ -6410,7 +6492,7 @@ async function applyUpdateMain(spec) {
   if (spec.sandbox) childEnv.FIN_INSTALL_DIR = spec.installDir;
   else if ('FIN_INSTALL_DIR' in childEnv) delete childEnv.FIN_INSTALL_DIR;
   const child = spawn(spec.staged, [], {
-    detached: true, stdio: 'ignore', windowsHide: true, cwd: spec.dir,
+    detached: true, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, cwd: spec.dir,
     env: childEnv
   });
   // 5) 健康检查 + exe 版本元数据双验证
@@ -6429,9 +6511,9 @@ async function applyUpdateMain(spec) {
   const writeMeta = obj => {
     try {
       let cur = {};
-      try { cur = JSON.parse(fs.readFileSync(metaPath, 'utf8')) || {}; } catch (e) {}
+      try { cur = JSON.parse(fs.readFileSync(metaPath, 'utf8')) || {}; } catch {}
       fs.writeFileSync(metaPath, JSON.stringify(Object.assign(cur, obj, { at: Date.now() }), null, 2), 'utf8');
-    } catch (e) {}
+    } catch {}
   };
   if (ok) {
     log('apply: OK ' + spec.ver);
@@ -6446,7 +6528,7 @@ async function applyUpdateMain(spec) {
       if (haveExe) fs.copyFileSync(prevExe, spec.target);
       if (haveUi) fs.copyFileSync(prevUi, spec.ui);
       if (fs.existsSync(spec.vbs)) {
-        spawn('wscript.exe', [spec.vbs], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        spawn('wscript.exe', [spec.vbs], { detached: true, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }).unref();
       }
     } catch (e) { why += ' / rollback err: ' + ((e && e.message) || e); }
     writeMeta({ result: 'failed', to: spec.ver, error: why });
@@ -6455,8 +6537,8 @@ async function applyUpdateMain(spec) {
   // 7) 暂存区自清（自身 exe 占用删除失败时留给下次 sweepStaleUpdateDirs 兜底）
   try {
     spawn('cmd.exe', ['/c', 'ping -n 6 127.0.0.1 >nul & rd /s /q "' + spec.dir + '"'],
-      { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  } catch (e) {}
+      { detached: true, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }).unref();
+  } catch {}
   process.exit(ok ? 0 : 1);
 }
 
@@ -6506,7 +6588,7 @@ else if (argv.includes('--restart'))   { doRestart(); process.exit(0); }
 else if (argv.includes('--uninstall')) { doUninstall(); process.exit(0); }
 else if (argv.includes('--apply-update')) {
   let spec = null;
-  try { spec = JSON.parse(argv[argv.indexOf('--apply-update') + 1]); } catch (e) {}
+  try { spec = JSON.parse(argv[argv.indexOf('--apply-update') + 1]); } catch {}
   if (!spec || !spec.staged) { console.error('bad --apply-update'); process.exit(2); }
   applyUpdateMain(spec).then(() => process.exit(0)).catch(e => {
     try {
