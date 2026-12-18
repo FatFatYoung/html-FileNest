@@ -4001,6 +4001,18 @@ function parseLnkCandidates(lnkPath) {
     if (!/^[\\/]{2}/.test(t) && !/^[a-z]:[\\\/]/i.test(t) && !/^[a-z][a-z0-9+.-]*:/i.test(t)) return;  // UNC/盘符/URL
     out.push({ t, rank });
   };
+  // ANSI 字节串按系统 ANSI 码页存盘（中文系统=GBK），latin1 直读=断串乱码。追加一份 GBK
+  // 解码孪生候选（+5 微加权）同台竞逐，真身由候选选择的实存校验裁决（2026-12-18 中文目标修）
+  const push2 = (s, rank) => {
+    push(s, rank);
+    const raw = String(s || '');
+    if (raw && /[^\x00-\x7f]/.test(raw)) {
+      try {
+        const g = new TextDecoder('gbk').decode(Buffer.from(raw, 'latin1'));
+        if (g && g !== raw) push(g, rank + 5);
+      } catch {}
+    }
+  };
   try {
     const buf = fs.readFileSync(lnkPath);
     if (buf.length < 76 || buf.readUInt32LE(0) !== 0x4C) return [];
@@ -4046,12 +4058,12 @@ function parseLnkCandidates(lnkPath) {
           const nnOff = cn + 0x08 < liEnd ? buf.readUInt32LE(cn + 0x08) : 0;
           const netName = (nnOffU && cn + nnOffU < liEnd ? readUtf16Z(cn + nnOffU) : '')
             || readAnsiZ(nnOff ? cn + nnOff : 0) || '';
-          if (netName) push(join2(netName, suffix), 900);
+          if (netName) push2(join2(netName, suffix), 900);
         }
         if ((liFlags & 0x01) && (baseOffU || baseOff)) {
           const base = (baseOffU && rel(baseOffU) ? readUtf16Z(rel(baseOffU)) : '')
             || readAnsiZ(rel(baseOff)) || '';
-          if (base) push(join2(base, suffix), 850);
+          if (base) push2(join2(base, suffix), 850);
         }
       } catch {}
     }
@@ -4077,7 +4089,7 @@ function parseLnkCandidates(lnkPath) {
         if (!sz || sz < 8 || p + sz > buf.length) break;
         if (buf.readUInt32LE(p + 4) === 0xa0000001) {
           push(readUtf16Z(p + 268), 950);    // TargetUnicode（260 ANSI + 8 头之后）
-          push(readAnsiZ(p + 8), 800);       // TargetAnsi（GBK 断串风险，靠 Unicode 优先）
+          push2(readAnsiZ(p + 8), 800);      // TargetAnsi（GBK 断串风险，靠 Unicode 优先）
           break;
         }
         p += sz;
@@ -4088,11 +4100,11 @@ function parseLnkCandidates(lnkPath) {
       /\\\\[A-Za-z0-9_.$-]+(?:\\[^\\/:*?"<>|\x00\r\n]+)+/g,
       /[A-Za-z]:\\(?:[^\\/:*?"<>|\x00\r\n]+\\)*[^\\/:*?"<>|\x00\r\n]+/g
     ];
-    for (const [txt, rank] of [[buf.toString('utf16le'), 600], [buf.toString('latin1'), 100]]) {
+    for (const [txt, rank, ansi] of [[buf.toString('utf16le'), 600, false], [buf.toString('latin1'), 100, true]]) {
       for (const re of rx) {
         re.lastIndex = 0;
         let m;
-        while ((m = re.exec(txt))) push(m[0], rank);
+        while ((m = re.exec(txt))) { if (ansi) push2(m[0], rank); else push(m[0], rank); }
       }
     }
   } catch { return []; }
@@ -4122,7 +4134,9 @@ async function resolveShortcutTarget(lnkPath) {
     + "if(-not $t){ try { $sh=New-Object -ComObject Shell.Application\n"
     + "  $t=$sh.Namespace('" + esc(dir) + "').ParseName('" + esc(base) + "').GetLink().Target.Path } catch { $t='' } }\n"
     + "if($t -match '^[a-z]:[\\\\/]' -or $t -like '\\\\*'){ $t=[Environment]::ExpandEnvironmentVariables($t) }\n"
-    + "Write-Output $t";
+    // 控制台 stdout 是 OEM 码页（中文系统=GBK），UTF-8 直读会把中文目标毁成问号/乱码
+    // （2026-12-18 修：中文目标快捷方式 stat failed 真凶）；改吐 Base64(UTF-16LE) 编码免疫
+    + "Write-Output ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($t)))";
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   let out = '';
   try {
@@ -4131,7 +4145,12 @@ async function resolveShortcutTarget(lnkPath) {
     out = await new Response(proc.stdout).text();
     await proc.exited;
   } catch {}
-  let comT = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).pop() || '';
+  // 输出为 Base64(UTF-16LE)；非 Base64 行=PS 没跑成，走 cscript 备援
+  const b64line = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).pop() || '';
+  let comT = '';
+  if (/^[A-Za-z0-9+/=]+$/.test(b64line)) {
+    try { comT = Buffer.from(b64line, 'base64').toString('utf16le').replace(/\0+$/, ''); } catch {}
+  }
   if (!comT) comT = await comShortcutTargetCscript(lnkPath);   // PowerShell 失败/被禁 → cscript 备援
   // 二进制结构化候选优先、COM 兜底（2026-11-18 客户案例）：无 LinkInfo 的非常规 .lnk 里
   // WSH 会吐截断值（如 \\host\share 根，恰好存在会误导），ExpString/LinkInfo 的完整路径证据更强；
@@ -4156,13 +4175,26 @@ async function resolveShortcutTarget(lnkPath) {
   const keys = all.map((c) => keySet(c.t));
   const keep = all.filter((a, i) => !all.some((b, j) => j !== i && b.rank >= a.rank
     && [...keys[j]].some((k) => [...keys[i]].some((m) => m.length < k.length && k.startsWith(m + '\\')))));
-  const t0 = (keep[0] || all[0] || {}).t || '';
-  let t = String(t0 || '').trim();
-  if (t) t = t.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => (process.env[k] != null ? process.env[k] : m));
-  if (t && !/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[a-z]:[\\\/]/i.test(t) && !/^[\\/]{2}/.test(t)) {
-    t = path.win32.resolve(dir, t);   // 相对目标 → 相对 .lnk 所在目录定绝对
+  const list = keep.length ? keep : all;
+  const fixup = (t0) => {
+    let t = String(t0 || '').trim();
+    if (t) t = t.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => (process.env[k] != null ? process.env[k] : m));
+    if (t && !/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[a-z]:[\\\/]/i.test(t) && !/^[\\/]{2}/.test(t)) {
+      t = path.win32.resolve(dir, t);   // 相对目标 → 相对 .lnk 所在目录定绝对
+    }
+    return t;
+  };
+  // 本地盘候选按实存裁决（2026-12-18）：乱码/陈旧候选 stat 不到即让位下一个候选，谁真存在
+  // 用谁；全部不存在取第一候选（报错文案保持原样）。UNC/URL 候选无可靠 fs 真身，按证据序取第一个。
+  let first = '';
+  for (const c of list) {
+    const t = fixup(c.t);
+    if (!t) continue;
+    if (!first) first = t;
+    if (!/^[a-z]:[\\\/]/i.test(t)) return t;
+    try { if (fs.existsSync(t)) return t; } catch {}
   }
-  return t;
+  return first;
 }
 
 // PowerShell 整体失败/被禁（执行策略/AppLocker）时的 COM 备援：cscript + WScript.Shell
@@ -4172,7 +4204,7 @@ async function comShortcutTargetCscript(lnkPath) {
     const vf = path.join(os.tmpdir(), 'fin_lnk_' + crypto.randomBytes(6).toString('hex') + '.vbs');
     fs.writeFileSync(vf, 'Set w=CreateObject("WScript.Shell")\nSet s=w.CreateShortcut(WScript.Arguments(0))\nWScript.Echo s.TargetPath\n');
     const proc = Bun.spawn(['cscript', '//Nologo', vf, lnkPath], { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
-    const out = await new Response(proc.stdout).text();
+    const out = decodeConsole(Buffer.from(await new Response(proc.stdout).arrayBuffer()));   // OEM 码页（中文=GBK），UTF-8 直读毁中文
     await proc.exited;
     try { fs.unlinkSync(vf); } catch {}
     return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).pop() || '';
