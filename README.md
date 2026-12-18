@@ -318,7 +318,22 @@ html-FileNest/
 
 ## Changelog
 
-**v2.6.1.0 (Latest)**
+**v2.7.0.0 (Latest)**
+
+  **New features**
+  - **Setup wizard with language selection**: double-clicking the installer now opens a language dialog (Chinese/English) immediately and then a step-by-step progress window reporting every install and uninstall step (stop old service, deploy files, start service, ready) with a progress bar.
+  - **One-click uninstaller**: a tiny uninstall.exe now ships next to the main executable and runs the standard uninstall flow with its own progress window and a single completion line.
+  - **Background jobs for heavy operations**: large deletes, moves and copies run as background jobs with a task panel while browsing stays responsive; small operations keep the instant synchronous path.
+  - **Faster windows and deletes**: install/uninstall windows appear instantly instead of waiting on slow script startup, and deleting a single file on very large indexes is now near-instant (previously it could take half a minute).
+
+  **Fixes**
+  - **Shortcuts with Chinese targets**: opening a shortcut whose target path contains Chinese characters no longer fails with "shortcut target not found (stat failed)" — target candidates are decoded from the system codepage and validated against the disk before use.
+  - **Copy/move onto a folder**: copy and move now append the source file name when the destination is an existing directory instead of failing with an access error.
+  - **Recycle bin empty**: the confirmation now shows the correct item count instead of "undefined items".
+  - **Copy verification**: verifying large-tree copies no longer blocks directory listing while it runs.
+  - **Folder picker and favorites**: fixed a crash when picking a virtual root and a stale favorites list after cancelling the picker.
+
+  **v2.6.1.0**
 
   **Fixes**
   - **Update module manual entry (missing in 2.6.0.0)**: the update module could previously only be opened from the update banner; the sidebar product name now shows the current version in small text beside it, an orange dot appears at its top-right when a newer version exists, and clicking the version opens the update module (notes, download progress, install with automatic rollback) as a manual check/update entry. Clicking when already up to date shows a centered "You are on the latest version" toast; the click entry is available to host-local clients only, consistent with the update feature itself.
