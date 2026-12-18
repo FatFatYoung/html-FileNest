@@ -321,9 +321,7 @@ html-FileNest/
 **v2.7.0.0 (Latest)**
 
   **New features**
-  - **Setup wizard with language selection**: double-clicking the installer now opens a language dialog (Chinese/English) immediately and then a step-by-step progress window reporting every install and uninstall step (stop old service, deploy files, start service, ready) with a progress bar.
   - **One-click uninstaller**: a tiny uninstall.exe now ships next to the main executable and runs the standard uninstall flow with its own progress window and a single completion line.
-  - **Background jobs for heavy operations**: large deletes, moves and copies run as background jobs with a task panel while browsing stays responsive; small operations keep the instant synchronous path.
   - **Faster windows and deletes**: install/uninstall windows appear instantly instead of waiting on slow script startup, and deleting a single file on very large indexes is now near-instant (previously it could take half a minute).
 
   **Fixes**
