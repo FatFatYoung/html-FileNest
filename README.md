@@ -324,12 +324,19 @@ html-FileNest/
   - **One-click uninstaller**: a tiny uninstall.exe now ships next to the main executable and runs the standard uninstall flow with its own progress window and a single completion line.
   - **Faster windows and deletes**: install/uninstall windows appear instantly instead of waiting on slow script startup, and deleting a single file on very large indexes is now near-instant (previously it could take half a minute).
 
+  **Improvements**
+  - **Batch operations run three at a time**: multi-select delete, move, copy and rename used to process items strictly one by one — they now run up to three items in parallel, cutting total time on large selections.
+  - **Copies and moves keep timestamps and attributes**: file modification times and attributes are preserved, and partial failures are reported per file instead of silently swallowed.
+  - **Cross-drive moves verify before deleting the source**: a cross-drive move now checks the copied result (file count and total bytes) before removing the source — on any mismatch the source is kept, so nothing is lost.
+  - **Incremental index updates**: disk changes now refresh the index incrementally as they happen (with a periodic reconciliation sweep) instead of triggering full rescans.
+
   **Fixes**
   - **Shortcuts with Chinese targets**: opening a shortcut whose target path contains Chinese characters no longer fails with "shortcut target not found (stat failed)" — target candidates are decoded from the system codepage and validated against the disk before use.
   - **Copy/move onto a folder**: copy and move now append the source file name when the destination is an existing directory instead of failing with an access error.
   - **Recycle bin empty**: the confirmation now shows the correct item count instead of "undefined items".
   - **Copy verification**: verifying large-tree copies no longer blocks directory listing while it runs.
   - **Folder picker and favorites**: fixed a crash when picking a virtual root and a stale favorites list after cancelling the picker.
+  - **One-shot commands close their windows on completion**: commands such as --uninstall now exit cleanly instead of leaving a window hanging.
 
   **v2.6.1.0**
 
