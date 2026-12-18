@@ -238,7 +238,7 @@ body {
   display: flex; flex-direction: column;
   transition: width 0.2s ease;
 }
-.preview.open { width: var(--preview-w, 440px); min-width: 240px; max-width: 75vw; position: relative; }
+.preview.open { width: var(--preview-w, 440px); max-width: 75vw; position: relative; } /* 下限 240 由拖拽 set 处钳；CSS min-width 会把开合过渡的起点钳到 240px 顿挫 */
 .preview.no-transition { transition: none !important; }
 /* 拖拽手柄：左边缘竖条 */
 .preview-resizer {
@@ -1434,6 +1434,16 @@ body {
     return h;
   }
 
+  // —— 取列表可用宽度：预览开合是 CSS 宽度过渡、不触发重渲，而虚拟滚动列数在渲染时固定；
+  //    若按过渡中的旧宽度取宽，动画结束后再渲染还会整体跳一次（2026-12-18）。
+  //    因此把宽度投影到过渡结束后的目标值（开=预览目标宽，合=1px 边线），稳态下恒等。——
+  function effectiveListWidth() {
+    var want = previewEl.classList.contains('open')
+      ? Math.min(Math.max(240, parseInt(previewEl.style.getPropertyValue('--preview-w'), 10) || 440), Math.round(window.innerWidth * 0.75))
+      : 1;
+    return listEl.clientWidth - (want - previewEl.offsetWidth);
+  }
+
   // —— 虚拟滚动渲染：物理行=文件按列数聚行、分组头独立成行；窗口只建可见行 ——
   function renderVirtual(rows) {
     listEl.classList.add('virtual');
@@ -1441,7 +1451,7 @@ body {
     var pitch = grid ? 136 : 35;   // 行高 128/34 + 间距 8/1
     var cols = 1;
     if (grid) {
-      var w = listEl.clientWidth - 24;
+      var w = effectiveListWidth() - 24;
       cols = Math.max(1, Math.floor((w + 8) / 158));   // auto-fill：最小列宽 150 + 间距 8
       listEl.style.setProperty('--vcols', cols);
     }
@@ -2403,6 +2413,7 @@ body {
     previewTitleEl.textContent = item.name;
     previewBodyEl.innerHTML = '';
     previewEl.classList.add('open');
+    renderList();   // 开合改变列表可用宽度：立即按目标宽度重排，列数不滞后于宽度过渡
     // 防御：如果 _zip 标记丢失但 path 含 ::，自动提取
     if (!item._zip && item.path && item.path.indexOf('::') > 0) {
       var _sep = item.path.indexOf('::');
@@ -2916,7 +2927,11 @@ body {
     $('btn-group').classList.toggle('toggled', state.group);
     renderList();
   };
-  $('preview-close').onclick = function () { previewEl.classList.remove('open'); revokeObjectUrls(); };  // 审查 #13：关闭预览回收 Blob URL
+  $('preview-close').onclick = function () {
+    previewEl.classList.remove('open');
+    revokeObjectUrls();   // 审查 #13：关闭预览回收 Blob URL
+    renderList();         // 收起改变列表可用宽度：立即按目标宽度重排
+  };
 
   // —— 侧栏收起/展开（工具栏按钮 / Ctrl+B，偏好持久化）——
   function applySidebar(collapsed) {
@@ -2957,6 +2972,7 @@ body {
       function onUp() {
         resizer.classList.remove('dragging');
         previewEl.classList.remove('no-transition');
+        renderList();   // 拖宽改变了列表可用宽度：按最终宽度重排列数
         document.removeEventListener('mousemove', onMove);
         document.removeEventListener('mouseup', onUp);
       }
