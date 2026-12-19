@@ -469,6 +469,10 @@ async function doAuto() { try { fs.writeFileSync(path.join(process.env.TEMP || '
   // 安装向导 UI：语言窗先弹（不需要权限，双击立即有反馈，2026-12-16 实证修复"双击无反应"），
   // 选完语言起进度窗，再提权安装；FIN_UI_LANG/FIN_UI_SPAWNED 环境变量随提权继承防重复
   if (!process.env.FIN_SILENT) {
+    // 提权后进程：解析 --fin-ui-spawned 参数，防止重复弹进度窗
+    if (process.argv.indexOf('--fin-ui-spawned') >= 0) {
+      process.env.FIN_UI_SPAWNED = '1';
+    }
     if (!process.env.FIN_UI_LANG) {
       UI_LANG = pickInstallLang();
       if (UI_LANG < 0) process.exit(0);   // 用户取消安装（显式退出，2026-12-16 实测 then 链退不掉）
@@ -485,7 +489,8 @@ async function doAuto() { try { fs.writeFileSync(path.join(process.env.TEMP || '
   if (!isAdmin()) {
     // 提权重启透传沙箱锚点（--fin-install-dir 在文件头还原），防 UAC 后回落默认目录
     elevateSelf([...(process.env.FIN_INSTALL_DIR ? ['--fin-install-dir', process.env.FIN_INSTALL_DIR] : []),
-        ...(process.env.FIN_UI_LANG ? ['--fin-lang', process.env.FIN_UI_LANG] : [])]);
+        ...(process.env.FIN_UI_LANG ? ['--fin-lang', process.env.FIN_UI_LANG] : []),
+        ...(process.env.FIN_UI_SPAWNED ? ['--fin-ui-spawned', process.env.FIN_UI_SPAWNED] : [])]);
     return;
   }
   try {
