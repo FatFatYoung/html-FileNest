@@ -1245,7 +1245,20 @@ body {
     return e ? '.' + e : '无后缀';
   }
   var CATEGORY_HEAD = ['文件夹', '图片', '压缩包'];   // 固定在前的类别；其余按后缀名分组
-  var groupCollapsed = {};   // 分组展开/收起状态
+  var groupCollapsed = {};   // 分组展开/收起状态（localStorage 持久化）
+  try {
+    var _gc = JSON.parse(localStorage.getItem('fn-group-collapsed') || 'null');
+    if (_gc && typeof _gc === 'object' && !Array.isArray(_gc)) {
+      Object.keys(_gc).forEach(function (k) { if (_gc[k]) groupCollapsed[k] = true; });
+    }
+  } catch (e) {}
+  function saveGroupCollapsed() {
+    try {
+      var compact = {};
+      Object.keys(groupCollapsed).forEach(function (k) { if (groupCollapsed[k]) compact[k] = true; });
+      localStorage.setItem('fn-group-collapsed', JSON.stringify(compact));
+    } catch (e) {}
+  }
 
   // —— 桌面入口（所有位置页）：桌面文件夹入口与盘符并列 ——
   function desktopEntry() {
@@ -1429,6 +1442,7 @@ body {
     h.textContent = (groupCollapsed[r.cat] ? '▸ ' : '▾ ') + grpName(r.cat) + tr('（{n}）', { n: r.count });
     h.onclick = function () {
       groupCollapsed[r.cat] = !groupCollapsed[r.cat];
+      saveGroupCollapsed();
       renderList();
     };
     return h;
@@ -2921,12 +2935,18 @@ body {
     saveSortPref();
     renderList();
   };
-  // —— 分组开关：按类型分组显示 ——
+  // —— 分组开关：按类型分组显示（偏好持久化 localStorage.fn-group，下次启动沿用） ——
+  function applyGroup(enabled) {
+    state.group = !!enabled;
+    try { localStorage.setItem('fn-group', state.group ? '1' : '0'); } catch (e) {}
+    var b = $('btn-group');
+    if (b) b.classList.toggle('toggled', state.group);
+  }
   $('btn-group').onclick = function () {
-    state.group = !state.group;
-    $('btn-group').classList.toggle('toggled', state.group);
+    applyGroup(!state.group);
     renderList();
   };
+  try { applyGroup(localStorage.getItem('fn-group') === '1'); } catch (e) { applyGroup(false); }
   $('preview-close').onclick = function () {
     previewEl.classList.remove('open');
     revokeObjectUrls();   // 审查 #13：关闭预览回收 Blob URL
