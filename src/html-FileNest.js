@@ -930,10 +930,13 @@ function runServer() {
     }
   }
   setTimeout(() => cleanupCache(false).catch(() => {}), 5000);
-  // 后台全局扫描建索引库（2026-11-17）：延时 3s 让服务先就绪；低速低优先级，
-  // 页面进入任一非盘符/非根主机目录即永久停止（stopGlobalScan）
+  // 后台扫描建索引库：
+  // 1) 启动时若有收藏项目 → 只扫收藏夹目录（不扫全盘），且在空闲时每 60 分钟强制重扫一次收藏夹目录；
+  //    若无收藏项目 → 触发全盘扫描。
+  // 2) 停止机制不变：页面进入任一非盘符/非根主机目录即调用 stopGlobalScan() 立即中止。
   recoverDirtyDirs();   // 2026-12-15：启动恢复——崩溃窗口内未 flush 的写先失效兜底
-  setTimeout(() => { startGlobalScan(cfg).catch(() => {}); }, 3000);
+  setTimeout(() => { startInitialScan(cfg).catch(() => {}); }, 3000);
+  setInterval(() => { scheduleIdleFavoritesScan().catch(() => {}); }, FAV_SCAN_INTERVAL_MS).unref();
   // 临时文件兜底清扫（#11/#12）：启动后延时首扫，此后每 6h
   setTimeout(() => { try { sweepStaleTemp(); } catch (_) {} }, 7000);
   setInterval(() => { try { sweepStaleTemp(); } catch (_) {} }, 6 * 3600000).unref();
@@ -941,7 +944,44 @@ function runServer() {
   startUpdateCheckLoop();
 }
 
+const FAV_SCAN_INTERVAL_MS = 60 * 60 * 1000;   // 空闲时收藏夹目录重扫周期：60 分钟
+const IDLE_QUIET_MS        = 30 * 1000;        // 距最后一次 HTTP 请求满 30 秒视为空闲
+const IDLE_RECHECK_MS      = 60 * 1000;        // 60 分钟定时点撞上忙碌时的重试间隔：1 分钟
+let _activeReqs = 0;
+let _lastReqAt = 0;
+
+function isSystemIdle() {
+  if (_activeReqs > 0) return false;
+  if (_jobs.size > 0) {
+    for (const j of _jobs.values()) {
+      if (j.state === 'queued' || j.state === 'running') return false;
+    }
+  }
+  return (Date.now() - _lastReqAt) >= IDLE_QUIET_MS;
+}
+
 function handleRequest(req, res) {
+  _activeReqs++;
+  _lastReqAt = Date.now();
+  const finish = () => { _activeReqs = Math.max(0, _activeReqs - 1); _lastReqAt = Date.now(); };
+  let ret;
+  try {
+    ret = _handleRequestImpl(req, res);
+  } catch (e) {
+    finish();
+    throw e;
+  }
+  if (ret && typeof ret.then === 'function') {
+    return ret.then(
+      (v) => { finish(); return v; },
+      (e) => { finish(); throw e; }
+    );
+  }
+  finish();
+  return ret;
+}
+
+function _handleRequestImpl(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   if (req.headers.origin && requestOriginAllowed(req)) {
@@ -974,6 +1014,7 @@ function handleRequest(req, res) {
   }
 
   if (p === '/ping') {
+    getWin32Finder();
     return sendJson(res, 200, {
       ok: true, service: APP_NAME, name: APP_NAME, version: SERVICE_VER, pid: process.pid,
       isLocal: isLocalRequest(req),
@@ -991,21 +1032,21 @@ function handleRequest(req, res) {
     });
   }
 
-  if (p === '/cache/clear') {
+      if (p === '/cache/clear') {
     cleanupCache(true).then(() => sendJson(res, 200, { ok: true }))
       .catch(e => sendJson(res, 500, { ok: false, error: String(e) }));
     return;
   }
 
-  if (p === '/' || p === '/index.html' || p === '/ui') {
-    return serveUI(res);
-  }
+      if (p === '/' || p === '/index.html' || p === '/ui') {
+        return serveUI(res);
+      }
 
-  if (p.startsWith('/api/')) {
-    return handleApi(req, res, p, q, cfg);
-  }
+      if (p.startsWith('/api/')) {
+        return handleApi(req, res, p, q, cfg);
+      }
 
-  sendJson(res, 404, { ok: false, error: 'not found' });
+      sendJson(res, 404, { ok: false, error: 'not found' });
 }
 
 // ============ UI 页面加载（index.html 独立文件，带 mtime 缓存） ============
@@ -2215,74 +2256,180 @@ function expandScanRoots(cfg) {
   return out;
 }
 
-// 全局扫描建库：目录串行，每 256 条目检查停止标志；符号链接/junction 目录不入队（防链接环）；
+function expandFavoriteDirs(cfg) {
+  const favs = loadFavorites();
+  if (!Array.isArray(favs) || !favs.length) return [];
+  const localRoots = [];
+  for (const name of Object.keys((cfg && cfg.sources) || {})) {
+    const src = cfg.sources[name];
+    if (src && src.type === 'local' && Array.isArray(src.roots)) localRoots.push(...src.roots);
+  }
+  const seen = new Set();
+  const dirs = [];
+  for (const f of favs) {
+    const raw = typeof f === 'string' ? f : (f && typeof f.path === 'string' ? f.path : '');
+    if (!raw) continue;
+    let norm;
+    try { norm = normalizeAbs(raw); } catch { continue; }
+    if (!norm.startsWith('\\\\') && !/^[A-Za-z]:\\/.test(norm)) continue;
+    if (isBareHost(norm) || isDenied(norm, cfg)) continue;
+    let dir = norm;
+    const explicitType = f && typeof f === 'object' ? f.type : '';
+    if (explicitType === 'file') {
+      dir = path.win32.dirname(norm);
+    } else if (explicitType !== 'dir') {
+      try {
+        dir = fs.statSync(norm).isDirectory() ? norm : path.win32.dirname(norm);
+      } catch {
+        dir = path.win32.dirname(norm);
+      }
+    }
+    if (!dir || (!dir.startsWith('\\\\') && !/^[A-Za-z]:\\/.test(dir))) continue;
+    if (isBareHost(dir) || isDenied(dir, cfg)) continue;
+    if (localRoots.length && !matchAnyRoot(dir, localRoots)) continue;
+    const key = dir.replace(/[\\\/]+$/, '').toLowerCase() + '\\';
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dirs.push(dir);
+  }
+  return dirs;
+}
+
+function isPathInDirs(targetPath, dirKeys) {
+  if (!targetPath || !dirKeys || !dirKeys.length) return false;
+  let norm;
+  try { norm = normalizeAbs(targetPath); } catch { return false; }
+  const nl = norm.toLowerCase();
+  for (const k of dirKeys) {
+    if (nl === k.slice(0, -1) || nl.startsWith(k)) return true;
+  }
+  return false;
+}
+
+// 全局/收藏夹后台扫描建库：目录串行，每 256 条目检查停止标志；符号链接/junction 目录不入队（防链接环）；
 // 无权限/坏盘跳过不入库（冷路径会报真实错误）；条目 key 统一由 path.win32.join 生成，与 listDir 同源保证库命中。
 // 优先走 Win32 FindFirstFileExW 单次枚举（零逐条 stat）；异常回落 readdir + 8 路并发 stat。
-async function startGlobalScan(cfg) {
+let _scanRunning = false;
+let _favScanRetryTimer = null;
+
+async function scanDirList(roots, cfg, label) {
   if (!indexDb()) return;
-  const queue = expandScanRoots(cfg);
-  if (!queue.length) return;
-  log('global scan start: ' + queue.join(', '));
+  if (!roots || !roots.length || _scanRunning) return;
+  _scanRunning = true;
+  const queue = roots.slice();
+  const tag = label || 'global scan';
+  log(tag + ' start: ' + queue.join(', '));
   let ndir = 0, nfile = 0;
-  while (queue.length) {
-    if (_scanStopped) { log('global scan aborted: ' + ndir + ' dirs, ' + nfile + ' files'); return; }
-    const dir = queue.shift();
-    let items = null;
-    try {
-      const winRes = await tryEnumDirWin32(dir, cfg, () => _scanStopped, 8);
-      if (winRes) {
-        if (winRes.aborted) { log('global scan aborted: ' + ndir + ' dirs'); return; }
-        items = winRes.items;
-        for (const it of items) {
-          if (it.type === 'dir') queue.push(it.path);
-        }
-      }
-    } catch {}
-    if (!items) {
-      items = [];
+  try {
+    while (queue.length) {
+      if (_scanStopped) { log(tag + ' aborted: ' + ndir + ' dirs, ' + nfile + ' files'); return; }
+      const dir = queue.shift();
+      let items = null;
       try {
-        const ents = await fs.promises.readdir(dir, { withFileTypes: true });
-        let _n = 0;
-        for (const ent of ents) {
-          if ((++_n & 255) === 0 && _scanStopped) { log('global scan aborted: ' + ndir + ' dirs'); return; }
-          const full = path.win32.join(dir, ent.name);
-          const link = ent.isSymbolicLink();
-          if (isDenied(full, cfg)) continue;
-          items.push({
-            name: ent.name, path: full,
-            type: ent.isDirectory() ? 'dir' : ent.isFile() ? 'file' : 'other',
-            size: 0, mtime: 0,
-            ext: (path.win32.extname(ent.name) || '').toLowerCase()
-          });
-          if (!link && ent.isDirectory()) queue.push(full);
-        }
-      } catch (e) { continue; }
-      // 8 路消费式并发 stat 补齐 size/mtime/type（快者多干，无批栅栏）
-      let idx = 0;
-      const workers = [];
-      for (let w = 0; w < 8 && w < items.length; w++) {
-        workers.push((async () => {
-          while (idx < items.length) {
-            if (_scanStopped) return;
-            const it = items[idx++];
-            try {
-              const s = await fs.promises.stat(it.path);
-              it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
-              it.size = s.size;
-              it.mtime = s.mtimeMs;
-            } catch {}
+        const winRes = await tryEnumDirWin32(dir, cfg, () => _scanStopped, 8);
+        if (winRes) {
+          if (winRes.aborted) { log(tag + ' aborted: ' + ndir + ' dirs'); return; }
+          items = winRes.items;
+          for (const it of items) {
+            if (it.type === 'dir') queue.push(it.path);
           }
-        })());
+        }
+      } catch {}
+      if (!items) {
+        items = [];
+        try {
+          const ents = await fs.promises.readdir(dir, { withFileTypes: true });
+          let _n = 0;
+          for (const ent of ents) {
+            if ((++_n & 255) === 0 && _scanStopped) { log(tag + ' aborted: ' + ndir + ' dirs'); return; }
+            const full = path.win32.join(dir, ent.name);
+            const link = ent.isSymbolicLink();
+            if (isDenied(full, cfg)) continue;
+            items.push({
+              name: ent.name, path: full,
+              type: ent.isDirectory() ? 'dir' : ent.isFile() ? 'file' : 'other',
+              size: 0, mtime: 0,
+              ext: (path.win32.extname(ent.name) || '').toLowerCase()
+            });
+            if (!link && ent.isDirectory()) queue.push(full);
+          }
+        } catch (e) { continue; }
+        // 8 路消费式并发 stat 补齐 size/mtime/type（快者多干，无批栅栏）
+        let idx = 0;
+        const workers = [];
+        for (let w = 0; w < 8 && w < items.length; w++) {
+          workers.push((async () => {
+            while (idx < items.length) {
+              if (_scanStopped) return;
+              const it = items[idx++];
+              try {
+                const s = await fs.promises.stat(it.path);
+                it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
+                it.size = s.size;
+                it.mtime = s.mtimeMs;
+              } catch {}
+            }
+          })());
+        }
+        await Promise.all(workers);
       }
-      await Promise.all(workers);
+      if (_scanStopped) { log(tag + ' aborted: ' + ndir + ' dirs'); return; }
+      try { writeDirIndex(dir, items); } catch {}
+      ndir++; nfile += items.length;
+      if ((ndir % 200) === 0) log(tag + ': ' + ndir + ' dirs, ' + nfile + ' files');
+      await sleep(0);   // 让出事件循环：前台请求永远优先
     }
-    if (_scanStopped) { log('global scan aborted: ' + ndir + ' dirs'); return; }
-    try { writeDirIndex(dir, items); } catch {}
-    ndir++; nfile += items.length;
-    if ((ndir % 200) === 0) log('global scan: ' + ndir + ' dirs, ' + nfile + ' files');
-    await sleep(0);   // 让出事件循环：前台请求永远优先
+    log(tag + ' done: ' + ndir + ' dirs, ' + nfile + ' files');
+  } finally {
+    _scanRunning = false;
   }
-  log('global scan done: ' + ndir + ' dirs, ' + nfile + ' files');
+}
+
+async function startGlobalScan(cfg) {
+  return scanDirList(expandScanRoots(cfg), cfg, 'global scan');
+}
+
+async function startInitialScan(cfg) {
+  const favDirs = expandFavoriteDirs(cfg);
+  if (favDirs.length > 0) {
+    return scanDirList(favDirs, cfg, 'favorites scan');
+  }
+  return startGlobalScan(cfg);
+}
+
+async function runIdleFavoritesScan() {
+  const cfg = loadConfig();
+  const favDirs = expandFavoriteDirs(cfg);
+  if (!favDirs.length) return;
+  _scanStopped = false;
+  try {
+    await scanDirList(favDirs, cfg, 'favorites idle scan');
+    await cleanupCache(false);
+  } finally {
+    _scanStopped = true;
+  }
+}
+
+async function scheduleIdleFavoritesScan() {
+  if (_scanRunning) return;
+  const cfg = loadConfig();
+  const favDirs = expandFavoriteDirs(cfg);
+  if (!favDirs.length) return;
+  if (!isSystemIdle()) {
+    if (!_favScanRetryTimer) {
+      _favScanRetryTimer = setTimeout(() => {
+        _favScanRetryTimer = null;
+        scheduleIdleFavoritesScan().catch(() => {});
+      }, IDLE_RECHECK_MS);
+      _favScanRetryTimer.unref();
+    }
+    return;
+  }
+  if (_favScanRetryTimer) {
+    clearTimeout(_favScanRetryTimer);
+    _favScanRetryTimer = null;
+  }
+  await runIdleFavoritesScan();
 }
 
 
@@ -3640,7 +3787,10 @@ async function thumbFile(res, q, cfg) {
   if (!fs.existsSync(tdir)) fs.mkdirSync(tdir, { recursive: true });
   const key = crypto.createHash('sha1').update(file + '|' + st.mtimeMs + '|' + st.size).digest('hex').slice(0, 20);
   const outFile = path.join(tdir, key + '.jpg');
-  if (fs.existsSync(outFile)) return sendImageFile(res, outFile, 'image/jpeg');
+  if (fs.existsSync(outFile)) {
+    recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+    return sendImageFile(res, outFile, 'image/jpeg');
+  }
 
   const head = readHead(file, (ext === '.ai' || ext === '.eps') ? 4 * 1048576 : 64 * 1048576);
 
@@ -3649,18 +3799,23 @@ async function thumbFile(res, q, cfg) {
     const thumb = extractPsdThumbnail(head);
     if (thumb && thumb.length >= 16 && thumb[0] === 0xFF && thumb[1] === 0xD8) {
       fs.writeFileSync(outFile, thumb);
+      recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
       return sendImageFile(res, outFile, 'image/jpeg');
     }
     const raw = extractPsdRawThumb(head);
     if (raw) {
       const rr = rawThumbToRgba(raw);
       const ok = await gdiThumbRgba(rr.rgba, rr.w, rr.h, outFile);
-      if (ok) return sendImageFile(res, outFile, 'image/jpeg');
+      if (ok) {
+        recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+        return sendImageFile(res, outFile, 'image/jpeg');
+      }
     }
     // 变体兜底（缩略图专用）：fmt=1 但载荷实为 JPEG（4 字节前缀 + FFD8..FFD9），魔数扫描
     const vjpg = extractPsdThumbVariant(head);
     if (vjpg) {
       fs.writeFileSync(outFile, vjpg);
+      recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
       return sendImageFile(res, outFile, 'image/jpeg');
     }
     // 合成图兜底（无缩略图资源的 PSD）：仅小文件、且合成数据是 raw/RLE（zip 压缩解析器不支持，防全黑假图）
@@ -3675,7 +3830,10 @@ async function thumbFile(res, q, cfg) {
           const comp = extractPsdComposite(head);
           if (comp && comp.width > 0 && comp.height > 0 && comp.width * comp.height <= 20000000) {
             const ok = await gdiThumbRgba(comp.rgba, comp.width, comp.height, outFile);
-            if (ok) return sendImageFile(res, outFile, 'image/jpeg');
+            if (ok) {
+              recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+              return sendImageFile(res, outFile, 'image/jpeg');
+            }
           }
         }
       } catch {}
@@ -3693,7 +3851,10 @@ async function thumbFile(res, q, cfg) {
       fs.writeFileSync(tifTmp, tif);
       const ok = await gdiThumb(tifTmp, outFile);
       try { fs.unlinkSync(tifTmp); } catch {}
-      if (ok) return sendImageFile(res, outFile, 'image/jpeg');
+      if (ok) {
+        recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+        return sendImageFile(res, outFile, 'image/jpeg');
+      }
     }
     let scanBufs;
     if (st.size <= 16 * 1048576) scanBufs = [readHead(file, st.size)];
@@ -3705,12 +3866,16 @@ async function thumbFile(res, q, cfg) {
       const th = extractPsdThumbnail(psBlock);
       if (th && th.length >= 16 && th[0] === 0xFF && th[1] === 0xD8) {
         fs.writeFileSync(outFile, th);
+        recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
         return sendImageFile(res, outFile, 'image/jpeg');
       }
       const raw = extractPsdRawThumb(psBlock);
       if (raw) {
         const rr = rawThumbToRgba(raw);
-        if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, outFile)) return sendImageFile(res, outFile, 'image/jpeg');
+        if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, outFile)) {
+          recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+          return sendImageFile(res, outFile, 'image/jpeg');
+        }
       }
     }
     for (const b of scanBufs) {
@@ -3720,7 +3885,10 @@ async function thumbFile(res, q, cfg) {
     // 四级：EPSI ASCII 预览（%%BeginPreview 注释块；0=白 最大值=黑，ps2epsi 同源约定）
     for (const b of scanBufs) {
       const epsi = extractEpsiPreview(b);
-      if (epsi && await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, outFile)) return sendImageFile(res, outFile, 'image/jpeg');
+      if (epsi && await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, outFile)) {
+        recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+        return sendImageFile(res, outFile, 'image/jpeg');
+      }
     }
     // 五级：PDF 兼容 AI/EPS（纯矢量无内嵌位图）→ WinRT 渲染首页（pdfFallback）
     if (head.length >= 5 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46 && head[4] === 0x2D) {
@@ -3730,7 +3898,10 @@ async function thumbFile(res, q, cfg) {
         ok = await gdiThumb(pdfTmp, outFile);
       }
       try { fs.unlinkSync(pdfTmp); } catch {}
-      if (ok) return sendImageFile(res, outFile, 'image/jpeg');
+      if (ok) {
+        recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+        return sendImageFile(res, outFile, 'image/jpeg');
+      }
     }
     // 六级：%!PS 纯 PostScript → Ghostscript 渲染（AGPL 独立进程；无 gs 维持 404）
     if (head.length >= 2 && head[0] === 0x25 && head[1] === 0x21) {
@@ -3740,13 +3911,17 @@ async function thumbFile(res, q, cfg) {
         ok = await gdiThumb(gsTmp, outFile);
       }
       try { fs.unlinkSync(gsTmp); } catch {}
-      if (ok) return sendImageFile(res, outFile, 'image/jpeg');
+      if (ok) {
+        recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
+        return sendImageFile(res, outFile, 'image/jpeg');
+      }
     }
     return sendJson(res, 404, { ok: false, error: 'no embedded preview' });
   }
 
   // 图片：GDI+ 缩放（200MB 以上不缩）；GDI+ 认不了但浏览器能显示的格式小文件原样回传
   if (st.size <= 200 * 1048576 && await gdiThumb(file, outFile)) {
+    recordThumbCache(cfg, path.win32.basename(outFile), file, st.mtimeMs, st.size);
     return sendImageFile(res, outFile, 'image/jpeg');
   }
   if (MIME[ext] && st.size < 2 * 1048576) return sendImageFile(res, file, MIME[ext]);
@@ -3856,6 +4031,7 @@ async function officePreview(res, q, cfg) {
     let pv = null;
     if (fs.existsSync(pvJpg)) {
       try { pv = fs.readFileSync(pvJpg); } catch (e) { pv = null; }
+      if (pv) recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
     } else {
       // ① DOS EPS 二进制头 TIFF 预览（Illustrator 8 及更早/导出 EPS 常见）
       const tif = extractEpsTiff(buf, zipSep > 0 ? null : file);
@@ -3879,7 +4055,10 @@ async function officePreview(res, q, cfg) {
           if (raw) {
             const rr = rawThumbToRgba(raw);
             try {
-              if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, pvJpg, 1024) && fs.existsSync(pvJpg)) pv = fs.readFileSync(pvJpg);
+              if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, pvJpg, 1024) && fs.existsSync(pvJpg)) {
+                pv = fs.readFileSync(pvJpg);
+                recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
+              }
             } catch {}
           }
         }
@@ -3892,7 +4071,10 @@ async function officePreview(res, q, cfg) {
         const epsi = extractEpsiPreview(buf);
         if (epsi) {
           try {
-            if (await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, pvJpg, 1024) && fs.existsSync(pvJpg)) pv = fs.readFileSync(pvJpg);
+            if (await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, pvJpg, 1024) && fs.existsSync(pvJpg)) {
+              pv = fs.readFileSync(pvJpg);
+              recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
+            }
           } catch {}
         }
       }
@@ -3911,7 +4093,11 @@ async function officePreview(res, q, cfg) {
       } catch {}
       try { fs.unlinkSync(gsSrc); } catch {}
       try { fs.unlinkSync(gsTmp); } catch {}
-      if (ok && fs.existsSync(pvJpg)) { pv = fs.readFileSync(pvJpg); return showPv(); }
+      if (ok && fs.existsSync(pvJpg)) {
+        pv = fs.readFileSync(pvJpg);
+        recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
+        return showPv();
+      }
       return sendJson(res, 200, { ok: true, type: 'fallback', message: (ext === '.eps' ? 'PostScript 格式 EPS 文件，需用 Illustrator 打开' : 'PostScript 格式 AI 文件，需用 Illustrator 打开'), ext });
     }
     // 未知格式：尝试按 PSD 处理（某些 AI 可能内嵌 PSD 数据）
@@ -3933,7 +4119,10 @@ async function officePreview(res, q, cfg) {
       const out2 = path.join(tdir2, ckey2 + '.pv.jpg');
       try {
         if (!fs.existsSync(out2)) await gdiThumbRgba(rr.rgba, rr.w, rr.h, out2, 1024);
-        if (fs.existsSync(out2)) return sendJson(res, 200, { ok: true, type: 'image', dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(out2).toString('base64'), ext });
+        if (fs.existsSync(out2)) {
+          recordThumbCache(cfg, path.win32.basename(out2), String(q.path), 0, buf.length);
+          return sendJson(res, 200, { ok: true, type: 'image', dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(out2).toString('base64'), ext });
+        }
       } catch {}
     }
     // 复合图像兜底（PSD/PSB 合成层；PSB 已适配 8 字节层区长度 + 4 字节 RLE 行长）
@@ -3969,6 +4158,7 @@ async function officePreview(res, q, cfg) {
       try { fs.unlinkSync(srcTmp); } catch {}
     }
     if (fs.existsSync(pvJpg3)) {
+      recordThumbCache(cfg, path.win32.basename(pvJpg3), String(q.path), 0, buf.length);
       return sendJson(res, 200, {
         ok: true, type: 'image',
         dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(pvJpg3).toString('base64'),
@@ -4920,8 +5110,14 @@ async function shortcutIconOp(res, lnkPath, cfg) {
   const key = crypto.createHash('sha1')
     .update('lnkico2|' + lnkPath + '|' + st.mtimeMs + '|' + st.size).digest('hex').slice(0, 20);
   const outFile = path.join(tdir, key + '.png');
-  if (fs.existsSync(outFile)) return sendImageFile(res, outFile, 'image/png');
-  if (ffiIconPng(lnkPath, outFile)) return sendImageFile(res, outFile, 'image/png');  // FFI 快路径 <20ms
+  if (fs.existsSync(outFile)) {
+    recordThumbCache(cfg, path.win32.basename(outFile), lnkPath, st.mtimeMs, st.size);
+    return sendImageFile(res, outFile, 'image/png');
+  }
+  if (ffiIconPng(lnkPath, outFile)) {
+    recordThumbCache(cfg, path.win32.basename(outFile), lnkPath, st.mtimeMs, st.size);
+    return sendImageFile(res, outFile, 'image/png');  // FFI 快路径 <20ms
+  }
   const esc = (s) => String(s).replace(/'/g, "''");
   const script = "$ErrorActionPreference='Stop'\n"
     + "Add-Type -AssemblyName System.Drawing\n"
@@ -6286,17 +6482,97 @@ function httpDownload(urlStr, destPath, opts) {
   });
 }
 
+// —— 缩略图缓存清单（cacheDir/thumbs-manifest.json）：
+// 记录每个缩略图文件名对应的源文件路径与元数据，供自动清理时保护收藏夹目录文件的缩略图
+// （只要源文件仍存在就保留，仅清理源文件已不存在的缩略图）。
+const _thumbManifestMem = new Map();
+
+function thumbManifestPath(cacheDir) {
+  return path.join(cacheDir, 'thumbs-manifest.json');
+}
+
+function loadThumbManifest(cacheDir) {
+  const k = path.resolve(cacheDir).toLowerCase();
+  if (_thumbManifestMem.has(k)) return _thumbManifestMem.get(k);
+  let m = {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(thumbManifestPath(cacheDir), 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) m = raw;
+  } catch {}
+  _thumbManifestMem.set(k, m);
+  return m;
+}
+
+function saveThumbManifest(cacheDir, manifest) {
+  const k = path.resolve(cacheDir).toLowerCase();
+  _thumbManifestMem.set(k, manifest);
+  const mp = thumbManifestPath(cacheDir);
+  try {
+    if (!Object.keys(manifest).length) {
+      if (fs.existsSync(mp)) fs.unlinkSync(mp);
+      return;
+    }
+    const tmp = mp + '.tmp.' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(manifest));
+    fs.renameSync(tmp, mp);
+  } catch {}
+}
+
+function recordThumbCache(cfg, fileName, sourcePath, mtimeMs, size) {
+  if (!cfg || !cfg.cacheDir || !fileName || !sourcePath) return;
+  const m = loadThumbManifest(cfg.cacheDir);
+  const prev = m[fileName];
+  if (prev && prev.path === sourcePath && prev.mtime === (mtimeMs || 0) && prev.size === (size || 0)) return;
+  m[fileName] = { path: sourcePath, mtime: mtimeMs || 0, size: size || 0, ts: Date.now() };
+  saveThumbManifest(cfg.cacheDir, m);
+}
+
 async function cleanupCache(force) {
   const cfg = loadConfig();
   if (!fs.existsSync(cfg.cacheDir)) return;
   const maxMs = (cfg.cacheMaxAgeHours || 24) * 3600000;
   const now = Date.now();
-  // 递归清理缓存文件（含 thumbs 等子目录），空目录顺手回收；写入端自建目录，删了可再生。
-  // lstat 不跟随符号链接、限深 8，保证绝不越出 cacheDir 真实子树。
+  const thumbsDir = path.join(cfg.cacheDir, 'thumbs');
+  const thumbsDirKey = path.resolve(thumbsDir).toLowerCase();
+  const manifestName = 'thumbs-manifest.json';
+
+  // 强制清理（/cache/clear）：全量清空缓存与缩略图清单
+  if (force) {
+    const sweepAll = (dir, depth) => {
+      let entries;
+      try { entries = fs.readdirSync(dir); } catch { return; }
+      for (const f of entries) {
+        const full = path.join(dir, f);
+        try {
+          const st = fs.lstatSync(full);
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) {
+            if (depth < 8) sweepAll(full, depth + 1);
+            try { if (fs.readdirSync(full).length === 0) fs.rmdirSync(full); } catch {}
+          } else if (st.isFile()) {
+            fs.unlinkSync(full);
+          }
+        } catch {}
+      }
+    };
+    sweepAll(cfg.cacheDir, 0);
+    _thumbManifestMem.delete(path.resolve(cfg.cacheDir).toLowerCase());
+    return;
+  }
+
+  // 自动清理：收藏夹目录文件的缩略图仅当源文件已不存在时才清理，源文件仍在则永久保留；
+  // 非收藏夹目录文件与其余缓存维持按 cacheMaxAgeHours 过期清理。
+  const favDirs = expandFavoriteDirs(cfg);
+  const favDirKeys = favDirs.map(d => d.replace(/[\\\/]+$/, '').toLowerCase() + '\\');
+  const manifest = loadThumbManifest(cfg.cacheDir);
+  let manifestDirty = false;
+
   const sweep = (dir, depth) => {
     let entries;
-    try { entries = fs.readdirSync(dir); } catch (e) { return; }
+    try { entries = fs.readdirSync(dir); } catch { return; }
+    const inThumbsDir = path.resolve(dir).toLowerCase() === thumbsDirKey;
     for (const f of entries) {
+      if (depth === 0 && (f === manifestName || f.startsWith(manifestName + '.tmp.'))) continue;
       const full = path.join(dir, f);
       try {
         const st = fs.lstatSync(full);
@@ -6304,13 +6580,45 @@ async function cleanupCache(force) {
         if (st.isDirectory()) {
           if (depth < 8) sweep(full, depth + 1);
           try { if (fs.readdirSync(full).length === 0) fs.rmdirSync(full); } catch {}
-        } else if (st.isFile() && (force || now - st.mtimeMs > maxMs)) {
-          fs.unlinkSync(full);
+        } else if (st.isFile()) {
+          if (inThumbsDir) {
+            const meta = manifest[f];
+            if (meta && meta.path && isPathInDirs(meta.path, favDirKeys)) {
+              let srcExists = false;
+              try { srcExists = fs.statSync(meta.path).isFile(); } catch { srcExists = false; }
+              if (srcExists) continue;   // 源文件仍存在：保留缩略图，不按时间清理
+              fs.unlinkSync(full);
+              delete manifest[f];
+              manifestDirty = true;
+              continue;
+            }
+            if (now - st.mtimeMs > maxMs) {
+              fs.unlinkSync(full);
+              if (meta) { delete manifest[f]; manifestDirty = true; }
+            }
+          } else if (now - st.mtimeMs > maxMs) {
+            fs.unlinkSync(full);
+          }
         }
       } catch {}
     }
   };
   sweep(cfg.cacheDir, 0);
+
+  // 清理清单中已无对应缓存文件的残留条目
+  const liveThumbs = new Set();
+  try {
+    if (fs.existsSync(thumbsDir)) {
+      for (const f of fs.readdirSync(thumbsDir)) liveThumbs.add(f);
+    }
+  } catch {}
+  for (const k of Object.keys(manifest)) {
+    if (!liveThumbs.has(k)) {
+      delete manifest[k];
+      manifestDirty = true;
+    }
+  }
+  if (manifestDirty) saveThumbManifest(cfg.cacheDir, manifest);
 }
 
 // —— 临时文件兜底回收（#11/#12）——
