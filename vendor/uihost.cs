@@ -9,8 +9,90 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Windows.Forms;
+
+[ComImport, Guid("728AB362-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinX509PrivateKey {
+    bool MachineContext { set; }
+    int Length { set; }
+    int ExportPolicy { set; }
+    int KeyUsage { set; }
+    int KeyProtection { set; }
+    bool Silent { set; }
+    void Create();
+}
+
+[ComImport, Guid("728AB35A-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinX509CertReq {
+    void InitializeFromPrivateKey(int Context, object pPrivateKey, [MarshalAs(UnmanagedType.BStr)] string strTemplateName);
+    object Subject { set; }
+    DateTime NotBefore { set; }
+    DateTime NotAfter { set; }
+    object HashAlgorithm { set; }
+    object X509Extensions { get; }
+    void Encode();
+}
+
+[ComImport, Guid("728AB303-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinX500Dn {
+    void Encode([MarshalAs(UnmanagedType.BStr)] string strName, int NameStrType);
+}
+
+[ComImport, Guid("728AB350-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinX509Enroll {
+    void InitializeFromRequest(object pRequest);
+    string CreateRequest(int EncodingType);
+    void InstallResponse(int Restrictions, [MarshalAs(UnmanagedType.BStr)] string strResponse, int Encoding, [MarshalAs(UnmanagedType.BStr)] string strPassword);
+    string CreatePFX([MarshalAs(UnmanagedType.BStr)] string strPassword, int ExportOption, int Encoding);
+}
+
+[ComImport, Guid("728AB300-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinObjectId {
+    void InitializeFromValue([MarshalAs(UnmanagedType.BStr)] string strValue);
+}
+
+[ComImport, Guid("728AB301-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinObjectIds {
+    void Add(object pObjectId);
+}
+
+[ComImport, Guid("728AB313-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinAltName {
+    void InitializeFromString(int NameType, [MarshalAs(UnmanagedType.BStr)] string strValue);
+}
+
+[ComImport, Guid("728AB314-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinAltNames {
+    void Add(object pAlternativeName);
+}
+
+[ComImport, Guid("728AB315-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinExtSan {
+    void InitializeEncode(object pValue);
+}
+
+[ComImport, Guid("728AB310-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinExtEku {
+    void InitializeEncode(object pValue);
+}
+
+[ComImport, Guid("728AB30F-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinExtKu {
+    void InitializeEncode(int UsageFlags);
+}
+
+[ComImport, Guid("728AB316-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinExtBc {
+    void InitializeEncode(bool IsCA, bool IsCritical);
+}
+
+[ComImport, Guid("728AB30E-217D-11DA-B2A4-000E7BBB2B09"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface IFinX509Exts {
+    void Add(object pExtension);
+}
 
 static class UiHost
 {
@@ -60,9 +142,121 @@ static class UiHost
                 MessageBox.Show(args[1], "html-FileNest", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
+            if (args.Length >= 5 && args[0] == "--make-cert")
+            {
+                return MakeSelfSignedCert(args[1], args[2], args[3], args[4]);
+            }
+            if (args.Length >= 2 && args[0] == "--remove-root-cert")
+            {
+                return RemoveRootCerts(args[1]);
+            }
         }
         catch (Exception e) { Console.Write("error:" + e.Message); return 1; }
         return 2;
+    }
+
+    static object CreateEnrollCom(string progId)
+    {
+        Type t = Type.GetTypeFromProgID(progId);
+        if (t == null) throw new Exception("COM ProgID not found: " + progId);
+        return Activator.CreateInstance(t);
+    }
+
+    static int MakeSelfSignedCert(string cn, string pfxPath, string cerPath, string pass)
+    {
+        object pkObj = CreateEnrollCom("X509Enrollment.CX509PrivateKey");
+        IFinX509PrivateKey pk = (IFinX509PrivateKey)pkObj;
+        pk.MachineContext = true;
+        pk.Length = 2048;
+        pk.ExportPolicy = 1;      // AllowExport
+        pk.KeyUsage = 0xffffff;  // AllowAllUsages
+        pk.KeyProtection = 0;    // NoProtection
+        pk.Silent = true;
+        pk.Create();
+
+        object reqObj = CreateEnrollCom("X509Enrollment.CX509CertificateRequestCertificate");
+        IFinX509CertReq req = (IFinX509CertReq)reqObj;
+        req.InitializeFromPrivateKey(2, pkObj, ""); // ContextMachine
+
+        object dnObj = CreateEnrollCom("X509Enrollment.CX500DistinguishedName");
+        ((IFinX500Dn)dnObj).Encode("CN=" + cn + " Local", 0);
+        req.Subject = dnObj;
+        req.NotBefore = DateTime.UtcNow.AddDays(-1);
+        req.NotAfter = DateTime.UtcNow.AddYears(10);
+
+        object sha256Obj = CreateEnrollCom("X509Enrollment.CObjectId");
+        ((IFinObjectId)sha256Obj).InitializeFromValue("2.16.840.1.101.3.4.2.1");
+        req.HashAlgorithm = sha256Obj;
+
+        object sansObj = CreateEnrollCom("X509Enrollment.CAlternativeNames");
+        object dnsObj = CreateEnrollCom("X509Enrollment.CAlternativeName");
+        ((IFinAltName)dnsObj).InitializeFromString(3, "localhost");
+        ((IFinAltNames)sansObj).Add(dnsObj);
+        object sanExt = CreateEnrollCom("X509Enrollment.CX509ExtensionAlternativeNames");
+        ((IFinExtSan)sanExt).InitializeEncode(sansObj);
+        ((IFinX509Exts)req.X509Extensions).Add(sanExt);
+
+        object ekuObj = CreateEnrollCom("X509Enrollment.CObjectId");
+        ((IFinObjectId)ekuObj).InitializeFromValue("1.3.6.1.5.5.7.3.1"); // Server Authentication
+        object ekusObj = CreateEnrollCom("X509Enrollment.CObjectIds");
+        ((IFinObjectIds)ekusObj).Add(ekuObj);
+        object ekuExt = CreateEnrollCom("X509Enrollment.CX509ExtensionEnhancedKeyUsage");
+        ((IFinExtEku)ekuExt).InitializeEncode(ekusObj);
+        ((IFinX509Exts)req.X509Extensions).Add(ekuExt);
+
+        object kuExt = CreateEnrollCom("X509Enrollment.CX509ExtensionKeyUsage");
+        ((IFinExtKu)kuExt).InitializeEncode((int)(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment));
+        ((IFinX509Exts)req.X509Extensions).Add(kuExt);
+
+        object bcExt = CreateEnrollCom("X509Enrollment.CX509ExtensionBasicConstraints");
+        ((IFinExtBc)bcExt).InitializeEncode(false, false);
+        ((IFinX509Exts)req.X509Extensions).Add(bcExt);
+
+        req.Encode();
+
+        IFinX509Enroll enroll = (IFinX509Enroll)CreateEnrollCom("X509Enrollment.CX509Enrollment");
+        enroll.InitializeFromRequest(reqObj);
+        string csr = enroll.CreateRequest(1);
+        enroll.InstallResponse(4, csr, 1, "");
+
+        string pfxB64 = enroll.CreatePFX(pass, 0, 1);
+        File.WriteAllBytes(pfxPath, Convert.FromBase64String(pfxB64.Trim()));
+
+        X509Certificate2 cert = new X509Certificate2(File.ReadAllBytes(pfxPath), pass, X509KeyStorageFlags.Exportable);
+        File.WriteAllBytes(cerPath, cert.Export(X509ContentType.Cert));
+        cert.FriendlyName = cn;
+
+        X509Store rootStore = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
+        rootStore.Open(OpenFlags.ReadWrite);
+        try
+        {
+            X509Certificate2Collection toRemove = new X509Certificate2Collection();
+            foreach (X509Certificate2 old in rootStore.Certificates)
+            {
+                if (old.Subject != null && old.Subject.IndexOf(cn, StringComparison.OrdinalIgnoreCase) >= 0) toRemove.Add(old);
+            }
+            rootStore.RemoveRange(toRemove);
+            rootStore.Add(cert);
+        }
+        finally { rootStore.Close(); }
+        return 0;
+    }
+
+    static int RemoveRootCerts(string cn)
+    {
+        X509Store rootStore = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
+        rootStore.Open(OpenFlags.ReadWrite);
+        try
+        {
+            X509Certificate2Collection toRemove = new X509Certificate2Collection();
+            foreach (X509Certificate2 old in rootStore.Certificates)
+            {
+                if (old.Subject != null && old.Subject.IndexOf(cn, StringComparison.OrdinalIgnoreCase) >= 0) toRemove.Add(old);
+            }
+            rootStore.RemoveRange(toRemove);
+        }
+        finally { rootStore.Close(); }
+        return 0;
     }
 
     static Icon LoadIcon()

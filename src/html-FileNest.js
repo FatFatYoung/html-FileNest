@@ -453,9 +453,8 @@ $w.ShowDialog() | Out-Null
   try {
     const ps1 = path.join(process.env.TEMP || '.', 'fn_prog.ps1');
     fs.writeFileSync(ps1, '\uFEFF' + ps, 'utf8');
-    spawnSync('powershell', ['-NoProfile', '-Command',
-      'Start-Process powershell -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Hidden","-File","' + ps1 + '") -WindowStyle Hidden'],
-      { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'], timeout: 8000 });
+    spawn('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ps1],
+      { detached: true, windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'ignore', 'ignore'] }).unref();
   } catch (e) { try { fs.writeFileSync(path.join(process.env.TEMP || '.', 'fn_prog_err.txt'), String(e && e.stack || e), 'utf8'); } catch {} }
 }
 async function doAuto() { try { fs.writeFileSync(path.join(process.env.TEMP || '.', 'fn_doauto_ran.txt'), 'ran', 'utf8'); } catch {}
@@ -682,10 +681,21 @@ function doUninstall() {
   spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   log('正在清理证书与启动脚本…', 'Cleaning certificates and startup script…');
-  try {
-    runPS("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {$_.Subject -like '*" + CERT_CN + "*'} | " +
-      "Remove-Item -Force -ErrorAction SilentlyContinue");
-  } catch {}
+  let certRemoved = false;
+  const uh = getUiHost();
+  if (uh) {
+    try {
+      const r = spawnSync(uh, ['--remove-root-cert', CERT_CN],
+        { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 });
+      certRemoved = !!(r && r.status === 0);
+    } catch {}
+  }
+  if (!certRemoved) {
+    try {
+      runPS("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object {$_.Subject -like '*" + CERT_CN + "*'} | " +
+        "Remove-Item -Force -ErrorAction SilentlyContinue");
+    } catch {}
+  }
   [VBS_PATH, PFX_PATH, CER_PATH].forEach(f => {
     try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
   });
@@ -1486,9 +1496,9 @@ function getDriveMappingsSync() {
   if (Date.now() - _driveMap.at < 15000) return _driveMap.list;
   const list = [];
   try {
-    const r = Bun.spawnSync(['powershell', '-NoProfile', '-NonInteractive', '-Command',
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
       "Get-SmbMapping | ForEach-Object { Write-Output ($_.LocalPath + '|' + $_.RemotePath) }"],
-      { windowsHide: true });
+      { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, timeout: 15000 });
     const out = String(r.stdout || '');
     for (const line of out.split(/\r?\n/)) {
       const i = line.indexOf('|');
@@ -3611,10 +3621,14 @@ async function gdiFallback(srcFile, outFile, edge) {
     '$dst.Dispose()'
   ].join('\n');
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand',
-      Buffer.from(ps, 'utf16le').toString('base64')], { stdout: 'ignore', stderr: 'ignore' });
+    const enc = Buffer.from(ps, 'utf16le').toString('base64');
+    const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', enc],
+      { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'ignore', 'ignore'] });
     const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, 15000);
-    const code = await proc.exited;
+    const code = await new Promise((resolve) => {
+      proc.once('error', () => resolve(-1));
+      proc.once('close', (c) => resolve(c));
+    });
     clearTimeout(killTimer);
     return code === 0 && fs.existsSync(outFile);
   } catch (e) { return false; }
@@ -3653,10 +3667,14 @@ async function pdfFallback(srcFile, outPng) {
     'exit 0'
   ].join('\n');
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand',
-      Buffer.from(ps, 'utf16le').toString('base64')], { stdout: 'ignore', stderr: 'ignore' });
+    const enc = Buffer.from(ps, 'utf16le').toString('base64');
+    const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', enc],
+      { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'ignore', 'ignore'] });
     const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, 20000);
-    const code = await proc.exited;
+    const code = await new Promise((resolve) => {
+      proc.once('error', () => resolve(-1));
+      proc.once('close', (c) => resolve(c));
+    });
     clearTimeout(killTimer);
     if (code !== 0 || !fs.existsSync(outPng)) return false;
     const h = fs.readFileSync(outPng);
@@ -4375,9 +4393,12 @@ async function createShortcutLnk(fullPath, target) {
     + "$sc.TargetPath='" + esc(target) + "'\n"
     + "$sc.Save()";
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-    { stdout: 'ignore', stderr: 'ignore' });
-  await proc.exited;
+  const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'ignore', 'ignore'] });
+  await new Promise((resolve) => {
+    proc.once('error', resolve);
+    proc.once('close', resolve);
+  });
   if (!fs.existsSync(fullPath)) throw new Error('shortcut create failed');
 }
 
@@ -4539,10 +4560,14 @@ async function resolveShortcutTarget(lnkPath) {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   let out = '';
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-      { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
-    out = await new Response(proc.stdout).text();
-    await proc.exited;
+    const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'ignore'] });
+    out = await new Promise((resolve) => {
+      const chunks = [];
+      proc.stdout.on('data', (c) => chunks.push(c));
+      proc.once('error', () => resolve(''));
+      proc.once('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
   } catch {}
   // 输出为 Base64(UTF-16LE)；非 Base64 行=PS 没跑成，走 cscript 备援
   const b64line = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).pop() || '';
@@ -5143,9 +5168,12 @@ async function shortcutIconOp(res, lnkPath, cfg) {
     + "Save-IconPng $hIcon '" + esc(outFile) + "'\n"
     + "[ShellIco]::DestroyIcon($hIcon) | Out-Null";
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-    { stdout: 'ignore', stderr: 'ignore' });
-  await proc.exited;
+  const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+    { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'ignore', 'ignore'] });
+  await new Promise((resolve) => {
+    proc.once('error', resolve);
+    proc.once('close', resolve);
+  });
   if (fs.existsSync(outFile)) return sendImageFile(res, outFile, 'image/png');
   return sendJson(res, 404, { ok: false, error: 'no icon' });
 }
@@ -5427,10 +5455,14 @@ $out | ConvertTo-Json -Compress
 `;
 
 async function queryShellNewTypes() {
-  const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-Command', SHELLNEW_QUERY_PS],
-    { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
-  const out = await new Response(proc.stdout).text();
-  await proc.exited;
+  const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', SHELLNEW_QUERY_PS],
+    { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'ignore'] });
+  const out = await new Promise((resolve) => {
+    const chunks = [];
+    proc.stdout.on('data', (c) => chunks.push(c));
+    proc.once('error', () => resolve(''));
+    proc.once('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
   let arr = [];
   try { const j = JSON.parse(out.trim() || '[]'); arr = Array.isArray(j) ? j : [j]; } catch { }
   return arr.filter(x => x && x.ext && x.name)
@@ -6702,6 +6734,18 @@ function elevateSelf(args) {
   process.exit(0);
 }
 function makeCert() {
+  // 优先走原生 uihost.exe --make-cert（零 PowerShell、零黑框，2026-12-20）；失败再退回 runPS
+  const uh = getUiHost();
+  if (uh) {
+    try {
+      const r = spawnSync(uh, ['--make-cert', CERT_CN, PFX_PATH, CER_PATH, PFX_PASS],
+        { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 });
+      if (r && r.status === 0 && fs.existsSync(PFX_PATH) && fs.existsSync(CER_PATH)) return;
+      log('native cert failed (status=' + (r && r.status) + '), fallback to powershell');
+    } catch (e) {
+      log('native cert error, fallback to powershell: ' + (e && e.message || e));
+    }
+  }
   const ps = `
 $ErrorActionPreference = 'Stop'
 try {
@@ -6718,11 +6762,12 @@ try {
   const r = runPS(ps);
   if (!/OK/.test(r.stdout || '')) log('cert warning: ' + (r.stdout || r.stderr || ''));
 }
-function runPS(script) {
+const PS_CREATION_FLAGS = 0x08000000;   // Win32 CREATE_NO_WINDOW：彻底禁止控制台/Windows Terminal 闪窗
+function runPS(script, timeoutMs) {
   return spawnSync('powershell',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand',
      Buffer.from(script, 'utf16le').toString('base64')],
-    { encoding: 'utf8', windowsHide: true });
+    { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, timeout: timeoutMs || 60000 });
 }
 function showMsg(title, msg, icon) {
   // 原生 uihost 提示框优先（秒开，2026-12-17）；Error/Warning 图标与 powershell 兜底走原路。
@@ -6776,11 +6821,16 @@ function sharePsQuote(s) { return String(s).replace(/'/g, "''"); }
 // PowerShell 执行（EncodedCommand 免引号注入 + -STA 剪贴板要求 + 超时强杀，gdiFallback 同款纪律）
 async function sharePsRun(script, timeoutMs) {
   try {
-    const proc = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand',
-      Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, stdout: 'pipe', stderr: 'ignore' });
+    const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64')],
+      { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'ignore'] });
     const killTimer = setTimeout(() => { try { proc.kill(); } catch {} }, timeoutMs || 15000);
-    const out = await new Response(proc.stdout).text();
-    const code = await proc.exited;
+    const { code, out } = await new Promise((resolve) => {
+      const chunks = [];
+      proc.stdout.on('data', (c) => chunks.push(c));
+      proc.once('error', () => resolve({ code: -1, out: '' }));
+      proc.once('close', (c) => resolve({ code: c, out: Buffer.concat(chunks).toString('utf8') }));
+    });
     clearTimeout(killTimer);
     return { code, out: String(out || '').trim() };
   } catch (e) { return { code: -1, out: 'ERR:' + String(e && e.message || e) }; }
