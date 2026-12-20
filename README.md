@@ -213,6 +213,7 @@ Edit `C:\html-FileNest\config.json`:
 | `allowedExtensions` | Whitelist of allowed extensions. Empty array = no restriction |
 | `deniedPaths` | Path blacklist: listed files/folders cannot be browsed, searched, read or modified (hidden from listings too). The app's own install directory is always denied (except the app-managed recycle bin, which stays readable for its preview/download; writes still blocked) |
 | `blockExecutables` | Reject executable files (default: true) |
+| `cacheMaxAgeHours` | Max age in hours before cached files and non-favorite thumbnails are removed by automatic cache cleanup (default: 24). Thumbnails belonging to files in your favorite folders are preserved during automatic cleanup for as long as the source file still exists (only removed once the source file is gone); manual `/cache/clear` still clears everything |
 | `security.allowedOrigins` | Webpage allowlist for API callers. The app's own UI origin (localhost/127.0.0.1 on the configured ports; defaults 20000/20443; same-origin calls with matching `Host` included) is always allowed and not subject to the list; entries are full origins (`http://192.168.1.10`: exact scheme+host+port) or bare domains (`192.168.1.10`: exact hostname, any scheme/port); exact match only - no wildcards, no subdomain inheritance (`b.a.com` needs its own entry); empty list (default) rejects every other site; `Origin: null` is always rejected |
 | `security.requireLocalOrigin` | Only accept requests from localhost (default: true) |
 | `security.authToken` | Optional auth token checked on `/api/*` requests via the `x-auth-token` header. The non-`/api` routes (`/ping`, `/open`, `/exists`, `/reveal`, `/open-folder`, `/cache/clear`) do not check it - they are restricted to localhost instead |
@@ -250,7 +251,7 @@ Config values support `${VAR}` syntax for dynamic expansion:
 - **Grouping** — Group files by category (folders, images, archives, and extensions) with collapsible group headers; both the grouping toggle and collapsed group states are remembered across sessions
 - **File preview** — Single-click to preview images, video, audio, PDF, text/code, Office (doc/docx/xls/xlsx/ppt/pptx), Design (PSD/PSB/AI); click archives (ZIP/JAR/TAR/GZ/RAR/7Z) to browse like a folder (navigate subdirectories, preview/download files inside); drag the left edge of the preview panel to resize
 - **Adaptive layout** — Filenames wrap naturally at any zoom level; list columns scale with font size
-- **Preview header** — 📂 open with system handler + ⬇ download button
+- **Preview header** — ⭐ favorite, 🚀 open with system handler, ⬇ download, 🗑️ delete, and ✕ close; favorite, open with system handler, and download are hidden for Recycle Bin items (inline preview and permanent delete remain available)
 - **Open with system handler** — Double-click or use the 📂 button in the preview header
 - **Context menu** — Right-click for Open, Preview, Reveal, Rename, Copy to…, Move to…, Delete; archive files add "Extract here" (unpack the whole archive into its own folder); files inside an archive show Preview / Download / Open with system handler
 - **Drag & drop upload** — Drag files into the window to upload
@@ -322,10 +323,15 @@ html-FileNest/
 
   **Improvements**
   - **Grouping preferences remembered across restarts**: toggling grouped view on/off and expanding or collapsing individual file groups are now persisted across sessions, so your layout is restored on the next launch.
+  - **Favorites-aware background scanning**: when favorites exist at startup, the background indexer scans only your favorite folders instead of walking every drive on the machine, and refreshes them every 60 minutes while idle (falling back to a full scan only when there are no favorites). Entering any subfolder still cancels the active background scan immediately.
+  - **Faster cold directory enumeration and sorting**: on Windows, cold directory listings and background scans now read file names, sizes, and timestamps in a single `FindFirstFileExW` pass (with automatic `fs` fallback) instead of calling `stat` on every file, and reuse a cached `Intl.Collator` for sorting. A one-time startup log marker (`dirEnum: win32 (FindFirstFileExW)` / `dirEnum: fs-fallback`) reports which path is active.
 
   **Fixes**
   - **Preview open/close grid jump**: opening, closing, or resizing the preview panel now re-packs the virtual file grid against the target width immediately instead of lagging behind the CSS width transition and shifting selection on the next render.
   - **Duplicate installer progress window on UAC elevation**: the installer now forwards `--fin-ui-spawned` across UAC elevation so the elevated process does not spawn a second progress window.
+  - **Recycle Bin preview restrictions**: the preview pane hides favorite, download, and open-with-system-handler buttons for Recycle Bin items, and the backend also blocks downloading or system-opening Recycle Bin files while keeping inline preview working.
+  - **Favorite thumbnails preserved across auto-cleanup**: automatic cache cleanup keeps thumbnails for files inside your favorite folders as long as the source file still exists (only removing them once the source file is deleted), while non-favorite cache entries continue to expire according to `cacheMaxAgeHours`.
+  - **No flashing PowerShell console windows**: all background PowerShell invocations now pass Win32 `CREATE_NO_WINDOW` (`0x08000000`) and `-NonInteractive`, and certificate generation and removal during install/uninstall now run natively via the embedded `uihost.exe` helper without spawning PowerShell.
 
   **v2.7.0.0**
 
