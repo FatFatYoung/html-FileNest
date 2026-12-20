@@ -2017,18 +2017,182 @@ function indexWrite(full) {
 }
 
 // 源头定序（2026-11-16）：目录优先固定（不随方向翻转），语义与前端 sortItems 一致；
-// 库快照与实时扫描共用同一比较函数，两条路径排序结果逐项一致
+// 库快照与实时扫描共用同一比较函数，两条路径排序结果逐项一致。
+// 模块级复用 Intl.Collator，避免在 O(n log n) 比较器内反复构造 collator。
+const _zhNameCollator = (typeof Intl !== 'undefined' && Intl.Collator)
+  ? new Intl.Collator('zh', { numeric: true })
+  : null;
+const _zhExtCollator = (typeof Intl !== 'undefined' && Intl.Collator)
+  ? new Intl.Collator('zh')
+  : null;
+
+function cmpZhName(a, b) {
+  return _zhNameCollator
+    ? _zhNameCollator.compare(a, b)
+    : String(a || '').localeCompare(String(b || ''), 'zh', { numeric: true });
+}
+
 function sortDirItems(items, sortKey, sortAsc) {
+  const dir = sortAsc ? 1 : -1;
   items.sort((a, b) => {
     if (a.type === 'dir' && b.type !== 'dir') return -1;
     if (b.type === 'dir' && a.type !== 'dir') return 1;
     let r = 0;
     if (sortKey === 'size') r = (a.size || 0) - (b.size || 0);
     else if (sortKey === 'mtime') r = (a.mtime || 0) - (b.mtime || 0);
-    else if (sortKey === 'type') r = (a.ext || '').localeCompare(b.ext || '');
-    if (r === 0) r = a.name.localeCompare(b.name, 'zh', { numeric: true });
-    return sortAsc ? r : -r;
+    else if (sortKey === 'type') {
+      const ea = a.ext || '', eb = b.ext || '';
+      r = _zhExtCollator ? _zhExtCollator.compare(ea, eb) : ea.localeCompare(eb, 'zh');
+    }
+    if (r === 0) r = cmpZhName(a.name, b.name);
+    return r * dir;
   });
+}
+
+// —— Win32 单次枚举（FindFirstFileExW + FindNextFileW）：
+//    Windows 在单次目录遍历中即返回 WIN32_FIND_DATAW（含 size / mtime / attributes），
+//    冷目录与 NAS/SMB 共享盘无需再做 N 次 fs.promises.stat（仅对符号链接/junction 补 stat）。
+//    仅 Bun+Windows 生效；Node.js / 非 Windows / 超长路径 / 加载或调用异常一律返回 null，
+//    无缝回落原 fs.promises.readdir + stat 路径。
+const _FILE_ATTRIBUTE_DIRECTORY     = 0x10;
+const _FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+const _FT_EPOCH_100NS = 11644473600000n * 10000n;
+let _win32Finder; // undefined=未初始化, null=回落 fs, object=已绑定
+
+function getWin32Finder() {
+  if (_win32Finder !== undefined) return _win32Finder;
+  _win32Finder = null;
+  if (process.platform !== 'win32' || !process.versions || !process.versions.bun) return _win32Finder;
+  try {
+    const { dlopen, FFIType, ptr } = require('bun:ffi');
+    const lib = dlopen('kernel32.dll', {
+      FindFirstFileExW: {
+        args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32],
+        returns: FFIType.ptr,
+      },
+      FindNextFileW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      FindClose: { args: [FFIType.ptr], returns: FFIType.i32 },
+    });
+    _win32Finder = {
+      ptr,
+      FindFirstFileExW: lib.symbols.FindFirstFileExW,
+      FindNextFileW: lib.symbols.FindNextFileW,
+      FindClose: lib.symbols.FindClose,
+    };
+  } catch {}
+  return _win32Finder;
+}
+
+function _isInvalidFindHandle(h) {
+  return !h || h === -1 || h === -1n || h === 0xffffffff || h === 0xffffffffffffffffn;
+}
+
+async function tryEnumDirWin32(dir, cfg, shouldStop, statConcurrency = 64) {
+  const finder = getWin32Finder();
+  if (!finder) return null;
+  const searchPath = dir.endsWith('\\') || dir.endsWith('/') ? (dir + '*') : (dir + '\\*');
+  if (searchPath.length >= 248) return null;
+  const buf = new Uint8Array(592);
+  const dv = new DataView(buf.buffer);
+  let searchW;
+  try {
+    searchW = Buffer.from(searchPath + '\0', 'utf16le');
+  } catch {
+    return null;
+  }
+  const h = finder.FindFirstFileExW(finder.ptr(searchW), 1, finder.ptr(buf), 0, null, 2);
+  if (_isInvalidFindHandle(h)) return null;
+
+  let realDir = '';
+  if ((cfg.deniedPaths || []).length) {
+    try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch {}
+  }
+
+  const items = [];
+  const reparseItems = [];
+  let seen = 0;
+  try {
+    for (;;) {
+      let name = '';
+      for (let i = 0; i < 260; i++) {
+        const ch = dv.getUint16(44 + i * 2, true);
+        if (ch === 0) break;
+        name += String.fromCharCode(ch);
+      }
+      if (name && name !== '.' && name !== '..') {
+        if ((++seen & 255) === 0) {
+          await sleep(0);
+          if (shouldStop()) return { aborted: true, items: [] };
+        }
+        const full = path.win32.join(dir, name);
+        const attrs = dv.getUint32(0, true);
+        const isReparse = !!(attrs & _FILE_ATTRIBUTE_REPARSE_POINT);
+        if (isReparse) {
+          if (!isDenied(full, cfg)) {
+            const it = {
+              name,
+              path: full,
+              type: (attrs & _FILE_ATTRIBUTE_DIRECTORY) ? 'dir' : 'file',
+              size: 0,
+              mtime: 0,
+              ext: (path.win32.extname(name) || '').toLowerCase(),
+            };
+            items.push(it);
+            reparseItems.push(it);
+          }
+        } else {
+          if (!isDenied(full, cfg, realDir ? realDir + '\\' + name : undefined)) {
+            const isDir = !!(attrs & _FILE_ATTRIBUTE_DIRECTORY);
+            const sLo = dv.getUint32(32, true);
+            const sHi = dv.getUint32(28, true);
+            const fLo = dv.getUint32(20, true);
+            const fHi = dv.getUint32(24, true);
+            const size = isDir ? 0 : (sHi * 4294967296 + sLo);
+            const mtime = Number((((BigInt(fHi) << 32n) | BigInt(fLo)) / 10000n) - 11644473600000n);
+            items.push({
+              name,
+              path: full,
+              type: isDir ? 'dir' : 'file',
+              size,
+              mtime,
+              ext: (path.win32.extname(name) || '').toLowerCase(),
+            });
+          }
+        }
+      }
+      if (!finder.FindNextFileW(h, finder.ptr(buf))) break;
+    }
+  } catch {
+    return null;
+  } finally {
+    try { finder.FindClose(h); } catch {}
+  }
+
+  // 符号链接 / junction 仅对少量重解析点补 stat（获取目标真实类型/大小/时间）
+  if (reparseItems.length) {
+    let idx = 0;
+    const workers = [];
+    const nWorkers = Math.max(1, Math.min(statConcurrency, reparseItems.length));
+    for (let w = 0; w < nWorkers; w++) {
+      workers.push((async () => {
+        while (idx < reparseItems.length) {
+          if (shouldStop()) return { aborted: true, items: [] };
+          const it = reparseItems[idx++];
+          try {
+            const s = await fs.promises.stat(it.path);
+            it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
+            it.size = s.size;
+            it.mtime = s.mtimeMs;
+          } catch {
+            markBadHost(it.path);
+          }
+        }
+      })());
+    }
+    await Promise.all(workers);
+    if (shouldStop()) return { aborted: true, items: [] };
+  }
+  return { aborted: false, items };
 }
 
 function expandScanRoots(cfg) {
@@ -2045,9 +2209,9 @@ function expandScanRoots(cfg) {
   return out;
 }
 
-// 全局扫描建库：目录串行 + 目录内 8 路并发 stat（给前台请求留足 UV 线程池余量，杜绝塞车），
-// 每 256 条目检查停止标志；符号链接/junction 目录不入队（防链接环）；无权限/坏盘跳过不入库
-// （冷路径会报真实错误）；条目 key 统一由 path.win32.join 生成，与 listDir 同源保证库命中
+// 全局扫描建库：目录串行，每 256 条目检查停止标志；符号链接/junction 目录不入队（防链接环）；
+// 无权限/坏盘跳过不入库（冷路径会报真实错误）；条目 key 统一由 path.win32.join 生成，与 listDir 同源保证库命中。
+// 优先走 Win32 FindFirstFileExW 单次枚举（零逐条 stat）；异常回落 readdir + 8 路并发 stat。
 async function startGlobalScan(cfg) {
   if (!indexDb()) return;
   const queue = expandScanRoots(cfg);
@@ -2057,42 +2221,55 @@ async function startGlobalScan(cfg) {
   while (queue.length) {
     if (_scanStopped) { log('global scan aborted: ' + ndir + ' dirs, ' + nfile + ' files'); return; }
     const dir = queue.shift();
-    let items = [];
+    let items = null;
     try {
-      const ents = await fs.promises.readdir(dir, { withFileTypes: true });
-      let _n = 0;
-      for (const ent of ents) {
-        if ((++_n & 255) === 0 && _scanStopped) { log('global scan aborted: ' + ndir + ' dirs'); return; }
-        const full = path.win32.join(dir, ent.name);
-        const link = ent.isSymbolicLink();
-        if (isDenied(full, cfg)) continue;
-        items.push({
-          name: ent.name, path: full,
-          type: ent.isDirectory() ? 'dir' : ent.isFile() ? 'file' : 'other',
-          size: 0, mtime: 0,
-          ext: (path.win32.extname(ent.name) || '').toLowerCase()
-        });
-        if (!link && ent.isDirectory()) queue.push(full);
-      }
-    } catch (e) { continue; }
-    // 8 路消费式并发 stat 补齐 size/mtime/type（快者多干，无批栅栏）
-    let idx = 0;
-    const workers = [];
-    for (let w = 0; w < 8 && w < items.length; w++) {
-      workers.push((async () => {
-        while (idx < items.length) {
-          if (_scanStopped) return;
-          const it = items[idx++];
-          try {
-            const s = await fs.promises.stat(it.path);
-            it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
-            it.size = s.size;
-            it.mtime = s.mtimeMs;
-          } catch {}
+      const winRes = await tryEnumDirWin32(dir, cfg, () => _scanStopped, 8);
+      if (winRes) {
+        if (winRes.aborted) { log('global scan aborted: ' + ndir + ' dirs'); return; }
+        items = winRes.items;
+        for (const it of items) {
+          if (it.type === 'dir') queue.push(it.path);
         }
-      })());
+      }
+    } catch {}
+    if (!items) {
+      items = [];
+      try {
+        const ents = await fs.promises.readdir(dir, { withFileTypes: true });
+        let _n = 0;
+        for (const ent of ents) {
+          if ((++_n & 255) === 0 && _scanStopped) { log('global scan aborted: ' + ndir + ' dirs'); return; }
+          const full = path.win32.join(dir, ent.name);
+          const link = ent.isSymbolicLink();
+          if (isDenied(full, cfg)) continue;
+          items.push({
+            name: ent.name, path: full,
+            type: ent.isDirectory() ? 'dir' : ent.isFile() ? 'file' : 'other',
+            size: 0, mtime: 0,
+            ext: (path.win32.extname(ent.name) || '').toLowerCase()
+          });
+          if (!link && ent.isDirectory()) queue.push(full);
+        }
+      } catch (e) { continue; }
+      // 8 路消费式并发 stat 补齐 size/mtime/type（快者多干，无批栅栏）
+      let idx = 0;
+      const workers = [];
+      for (let w = 0; w < 8 && w < items.length; w++) {
+        workers.push((async () => {
+          while (idx < items.length) {
+            if (_scanStopped) return;
+            const it = items[idx++];
+            try {
+              const s = await fs.promises.stat(it.path);
+              it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
+              it.size = s.size;
+              it.mtime = s.mtimeMs;
+            } catch {}
+          }
+        })());
+      }
+      await Promise.all(workers);
     }
-    await Promise.all(workers);
     if (_scanStopped) { log('global scan aborted: ' + ndir + ' dirs'); return; }
     try { writeDirIndex(dir, items); } catch {}
     ndir++; nfile += items.length;
@@ -2125,9 +2302,7 @@ async function listDir(req, res, q, cfg) {
     const items = names.map((n) => ({
       name: n, path: dir + '\\' + n, type: 'dir', size: 0, mtime: 0, ext: ''
     }));
-    items.sort((a, b) => sortAsc
-      ? a.name.localeCompare(b.name, 'zh', { numeric: true })
-      : b.name.localeCompare(a.name, 'zh', { numeric: true }));
+    items.sort((a, b) => (sortAsc ? 1 : -1) * cmpZhName(a.name, b.name));
     sendJson(res, 200, { ok: true, path: dir, fast, items });
     return;
   }
@@ -2147,61 +2322,77 @@ async function listDir(req, res, q, cfg) {
   const st = await fs.promises.stat(dir);
   if (!st.isDirectory()) throw new Error('not a directory');
 
-  const ents = await fs.promises.readdir(dir, { withFileTypes: true });
-  const items = [];
-  // realDir：父目录真实路径每目录解析一次；非符号链接条目的真实路径 = 父真实路径 + 条目名，
-  // 免逐条目 realpathSync（万级目录曾因此每条 0.12ms，2026-11-15 修）
-  let realDir = '';
-  if ((cfg.deniedPaths || []).length) {
-    try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch {}
-  }
-  let _n = 0;
-  for (const ent of ents) {
-    if ((++_n & 255) === 0 && dead()) return;   // 每 256 条检查一次客户端是否已放弃
-    const full = path.win32.join(dir, ent.name);
-    const link = ent.isSymbolicLink();
-    if (isDenied(full, cfg, link || !realDir ? undefined : realDir + '\\' + ent.name)) continue;
-    let type = 'other', size = 0, mtime = 0;
-    if (fast) {
-      // Dirent 自带类型（零系统调用）；符号链接/junction 需 stat 跟随判断
-      if (link) {
-        try {
-          const s = await fs.promises.stat(full);
-          type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
-        } catch (e) { markBadHost(full); }
-      } else {
-        type = ent.isDirectory() ? 'dir' : ent.isFile() ? 'file' : 'other';
-      }
-    }
-    items.push({
-      name: ent.name,
-      path: full,
-      type,
-      size: fast ? null : size,
-      mtime: fast ? null : mtime,
-      ext: (path.win32.extname(ent.name) || '').toLowerCase()
-    });
-  }
+  let items = null;
+  // 非 fast 且非 UNC 主机根目录：优先走 Win32 FindFirstFileExW 单次枚举（直接带出 size/mtime，
+  // 零逐条 stat）；仅符号链接/junction 补 stat；任意异常/非 Windows 无缝回落原 fs 路径
   if (!fast) {
-    // 消费式并发 stat（64 worker）：旧版逐条 await 是 N 次串行系统调用，万级目录耗时
-    // 随文件数线性膨胀（2026-11-15 卡顿主因）；并发批的批栅栏会被慢条目拖住，改
-    // 无栅栏消费式，快者多干
-    let idx = 0;
-    const workers = [];
-    for (let w = 0; w < 64 && w < items.length; w++) {
-      workers.push((async () => {
-        while (idx < items.length) {
-          const it = items[idx++];
-          try {
-            const s = await fs.promises.stat(it.path);
-            it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
-            it.size = s.size;
-            it.mtime = s.mtimeMs;
-          } catch (e) { markBadHost(it.path); }
-        }
-      })());
+    try {
+      const winRes = await tryEnumDirWin32(dir, cfg, dead, 64);
+      if (winRes) {
+        if (winRes.aborted) return;
+        items = winRes.items;
+      }
+    } catch {}
+  }
+  if (!items) {
+    const ents = await fs.promises.readdir(dir, { withFileTypes: true });
+    items = [];
+    // realDir：父目录真实路径每目录解析一次；非符号链接条目的真实路径 = 父真实路径 + 条目名，
+    // 免逐条目 realpathSync（万级目录曾因此每条 0.12ms，2026-11-15 修）
+    let realDir = '';
+    if ((cfg.deniedPaths || []).length) {
+      try { realDir = path.win32.normalize(fs.realpathSync(dir)).replace(/[\\\/]+$/, ''); } catch {}
     }
-    await Promise.all(workers);
+    let _n = 0;
+    for (const ent of ents) {
+      if ((++_n & 255) === 0 && dead()) return;   // 每 256 条检查一次客户端是否已放弃
+      const full = path.win32.join(dir, ent.name);
+      const link = ent.isSymbolicLink();
+      if (isDenied(full, cfg, link || !realDir ? undefined : realDir + '\\' + ent.name)) continue;
+      let type = 'other', size = 0, mtime = 0;
+      if (fast) {
+        // Dirent 自带类型（零系统调用）；符号链接/junction 需 stat 跟随判断
+        if (link) {
+          try {
+            const s = await fs.promises.stat(full);
+            type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
+          } catch (e) { markBadHost(full); }
+        } else {
+          type = ent.isDirectory() ? 'dir' : ent.isFile() ? 'file' : 'other';
+        }
+      }
+      items.push({
+        name: ent.name,
+        path: full,
+        type,
+        size: fast ? null : size,
+        mtime: fast ? null : mtime,
+        ext: (path.win32.extname(ent.name) || '').toLowerCase()
+      });
+    }
+    if (!fast) {
+      // 消费式并发 stat（64 worker）：旧版逐条 await 是 N 次串行系统调用，万级目录耗时
+      // 随文件数线性膨胀（2026-11-15 卡顿主因）；并发批的批栅栏会被慢条目拖住，改
+      // 无栅栏消费式，快者多干
+      let idx = 0;
+      const workers = [];
+      for (let w = 0; w < 64 && w < items.length; w++) {
+        workers.push((async () => {
+          while (idx < items.length) {
+            if (dead()) return;
+            const it = items[idx++];
+            try {
+              const s = await fs.promises.stat(it.path);
+              it.type = s.isDirectory() ? 'dir' : s.isFile() ? 'file' : 'other';
+              it.size = s.size;
+              it.mtime = s.mtimeMs;
+            } catch (e) { markBadHost(it.path); }
+          }
+        })());
+      }
+      await Promise.all(workers);
+      if (dead()) return;
+    }
   }
   // 源头定序（2026-11-16）：目录优先固定（不随方向翻转），语义与前端 sortItems 一致
   sortDirItems(items, sortKey, sortAsc);
