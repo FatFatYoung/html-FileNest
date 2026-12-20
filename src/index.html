@@ -2448,7 +2448,9 @@ body {
         },
         loadTextPrefix: tr('无法读取: '),
         preStyle: 'white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.6;padding:12px;color:var(--text);background:var(--bg-2);border-radius:6px;max-height:70vh;overflow:auto;margin:0;',
-        fallbackInfo: tr('压缩包内文件 · {s} · 点击下载按钮获取', { s: formatSize(item.size) })
+        fallbackInfo: isRecycleItem(item)
+          ? tr('压缩包内文件 · {s}', { s: formatSize(item.size) })
+          : tr('压缩包内文件 · {s} · 点击下载按钮获取', { s: formatSize(item.size) })
       });
       return;
     }
@@ -3000,9 +3002,13 @@ body {
       document.addEventListener('mouseup', onUp);
     });
   })();
+  function isRecycleItem(item) {
+    if (!item) return false;
+    return !!(item._recycle || (state.current && state.current.path === '*recycle*'));
+  }
   $('preview-open').onclick = function () {
     var item = state.previewItem;
-    if (!item) return;
+    if (!item || isRecycleItem(item)) return;
     apiPost('/api/open', { path: item.path });
   };
   $('preview-delete').onclick = function () {
@@ -3017,20 +3023,26 @@ body {
     }
   };
   function updatePreviewFavBtn() {
-    var btn = $('preview-fav');
-    if (!btn || !state.previewItem) return;
-    if (state.previewItem._recycle) { btn.style.display = 'none'; return; }
-    btn.style.display = '';
-    var fav = isFav(state.previewItem.path);
-    btn.textContent = fav ? '⭐' : '☆';
-    btn.title = fav ? tr('取消收藏') : tr('收藏到首页');
+    var item = state.previewItem;
+    if (!item) return;
+    var isRec = isRecycleItem(item);
+    var favBtn = $('preview-fav');
+    var openBtn = $('preview-open');
+    var dlBtn = $('preview-download');
+    if (favBtn) favBtn.style.display = isRec ? 'none' : '';
+    if (openBtn) openBtn.style.display = (isRec || !IS_LOCAL) ? 'none' : '';
+    if (dlBtn) dlBtn.style.display = isRec ? 'none' : '';
+    if (isRec || !favBtn) return;
+    var fav = isFav(item.path);
+    favBtn.textContent = fav ? '⭐' : '☆';
+    favBtn.title = fav ? tr('取消收藏') : tr('收藏到首页');
   }
   $('preview-fav').onclick = function () {
-    if (state.previewItem) toggleFavorite(state.previewItem);
+    if (state.previewItem && !isRecycleItem(state.previewItem)) toggleFavorite(state.previewItem);
   };
   $('preview-download').onclick = function () {
     var item = state.previewItem;
-    if (!item) return;
+    if (!item || isRecycleItem(item)) return;
     // 防御：path 含 :: 但 _zip 标记丢失时自动提取
     if (!item._zip && item.path && item.path.indexOf('::') > 0) {
       var _s = item.path.indexOf('::');

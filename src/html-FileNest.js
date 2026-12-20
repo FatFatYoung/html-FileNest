@@ -3042,6 +3042,9 @@ function applyActiveContentGuard(headers, ext) {
 // —— 多格式压缩包提取单个文件 ——
 async function archiveExtract(req, res, q, cfg) {
   const file = resolveAllowedPath(q.path, cfg, { trashRead: true });
+  if (isRecycleChild(file) && (q.download === '1' || q.download === 'true')) {
+    return sendJson(res, 403, { ok: false, error: 'recycle bin items cannot be downloaded' });
+  }
   const entry = String(q.entry || '');
   if (!entry) throw new Error('missing entry');
   for (const p of [entry, file]) {
@@ -3987,6 +3990,10 @@ function streamFile(req, res, q, cfg) {
       const ext  = path.win32.extname(file).toLowerCase().slice(1);
       const mime = getMime(ext);
       const dl   = q.download === '1' || q.download === 'true';
+      if (dl && isRecycleChild(file)) {
+        sendJson(res, 403, { ok: false, error: 'recycle bin items cannot be downloaded' });
+        return resolve();
+      }
       const fname = path.win32.basename(file);
 
       const headers = {
@@ -5884,6 +5891,13 @@ function hasUnsafeName(p) {
 }
 
 async function openOp(res, data, cfg) {
+  const rawPath = String((data && data.path) || '');
+  const baseCheck = rawPath.indexOf('::') > 0 ? rawPath.substring(0, rawPath.indexOf('::')) : rawPath;
+  try {
+    if (baseCheck && isRecycleChild(normalizeAbs(baseCheck))) {
+      return sendJson(res, 403, { ok: false, error: 'recycle bin items cannot be opened with system apps' });
+    }
+  } catch {}
   // 扩展名黑名单统一前置（2026-11-18 定正）：.lnk 在黑名单 → 全面封禁；不在 → 走下方追溯
   const extCheck = checkExtension(data.path || '', cfg);
   if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
@@ -6001,6 +6015,9 @@ async function handleFileOp(op, q, res, cfg) {
   if (op === '/exists') return sendJson(res, 200, { ok: true, exists: true, path: target.displayPath });
 
   if (op === '/open') {
+    if (isRecycleChild(localPath)) {
+      return sendJson(res, 403, { ok: false, error: 'recycle bin items cannot be opened with system apps' });
+    }
     // 快捷方式追溯：.lnk 不在黑名单时解析真实目标按目标策略处理（目标照常过黑名单）
     if (isLnkPath(localPath)) {
       let plan;
