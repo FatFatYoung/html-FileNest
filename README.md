@@ -246,8 +246,8 @@ Config values support `${VAR}` syntax for dynamic expansion:
 - **Collapsible sidebar** — Collapse/expand the directory tree via the toolbar button or `Ctrl+B`; the choice is remembered across sessions
 - **Desktop entry** — The "All Locations" page shows a "Desktop" folder entry alongside the drives, opening the user's Desktop folder like any directory
 - **Filename search** — Press Enter to search file/folder names — the current folder first, then optionally continue into subfolders after a confirmation
-- **Sorting** — Sort by name, size, modified time, or type (ascending/descending)
-- **Grouping** — Group files by category (folders, documents, images, videos, etc.)
+- **Sorting** — Sort by name, size, modified time, or type (ascending/descending); the choice is remembered across sessions
+- **Grouping** — Group files by category (folders, images, archives, and extensions) with collapsible group headers; both the grouping toggle and collapsed group states are remembered across sessions
 - **File preview** — Single-click to preview images, video, audio, PDF, text/code, Office (doc/docx/xls/xlsx/ppt/pptx), Design (PSD/PSB/AI); click archives (ZIP/JAR/TAR/GZ/RAR/7Z) to browse like a folder (navigate subdirectories, preview/download files inside); drag the left edge of the preview panel to resize
 - **Adaptive layout** — Filenames wrap naturally at any zoom level; list columns scale with font size
 - **Preview header** — 📂 open with system handler + ⬇ download button
@@ -318,7 +318,16 @@ html-FileNest/
 
 ## Changelog
 
-**v2.7.0.0 (Latest)**
+**v2.7.1.0 (Latest)**
+
+  **Improvements**
+  - **Grouping preferences remembered across restarts**: toggling grouped view on/off and expanding or collapsing individual file groups are now persisted across sessions, so your layout is restored on the next launch.
+
+  **Fixes**
+  - **Preview open/close grid jump**: opening, closing, or resizing the preview panel now re-packs the virtual file grid against the target width immediately instead of lagging behind the CSS width transition and shifting selection on the next render.
+  - **Duplicate installer progress window on UAC elevation**: the installer now forwards `--fin-ui-spawned` across UAC elevation so the elevated process does not spawn a second progress window.
+
+  **v2.7.0.0**
 
   **New features**
   - **One-click uninstaller**: a tiny uninstall.exe now ships next to the main executable and runs the standard uninstall flow with its own progress window and a single completion line.
