@@ -2062,7 +2062,10 @@ let _win32Finder; // undefined=未初始化, null=回落 fs, object=已绑定
 function getWin32Finder() {
   if (_win32Finder !== undefined) return _win32Finder;
   _win32Finder = null;
-  if (process.platform !== 'win32' || !process.versions || !process.versions.bun) return _win32Finder;
+  if (process.platform !== 'win32' || !process.versions || !process.versions.bun) {
+    try { log('dirEnum: fs-fallback (' + (process.versions && process.versions.bun ? process.platform : 'non-bun') + ')'); } catch {}
+    return _win32Finder;
+  }
   try {
     const { dlopen, FFIType, ptr } = require('bun:ffi');
     const lib = dlopen('kernel32.dll', {
@@ -2079,7 +2082,10 @@ function getWin32Finder() {
       FindNextFileW: lib.symbols.FindNextFileW,
       FindClose: lib.symbols.FindClose,
     };
-  } catch {}
+    try { log('dirEnum: win32 (FindFirstFileExW)'); } catch {}
+  } catch (e) {
+    try { log('dirEnum: fs-fallback (ffi load failed: ' + (e && e.message || e) + ')'); } catch {}
+  }
   return _win32Finder;
 }
 
