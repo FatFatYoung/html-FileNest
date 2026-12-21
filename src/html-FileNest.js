@@ -5191,6 +5191,11 @@ async function getNewFileTypes() {
 }
 
 const SHELLNEW_QUERY_PS = String.raw`$ErrorActionPreference = 'SilentlyContinue'
+try {
+  $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+  [Console]::OutputEncoding = $utf8NoBom
+  $OutputEncoding = $utf8NoBom
+} catch {}
 if (-not ('SnNew2.SH' -as [type])) {
   Add-Type -Namespace SnNew2 -Name SH -MemberDefinition @'
 [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string s, System.Text.StringBuilder b, uint c, IntPtr r);
@@ -5451,31 +5456,45 @@ foreach ($k in ($allExt | Sort-Object)) {
     icon = (Get-IconB64b $k)
   })
 }
-$out | ConvertTo-Json -Compress
+$jsonStr = ($out | ConvertTo-Json -Compress)
+'__FN_JSON__' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($jsonStr))
 `;
 
 async function queryShellNewTypes() {
-  const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', SHELLNEW_QUERY_PS],
-    { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'ignore'] });
-  const out = await new Promise((resolve) => {
-    const chunks = [];
-    proc.stdout.on('data', (c) => chunks.push(c));
-    proc.once('error', () => resolve(''));
-    proc.once('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
-  });
-  let arr = [];
-  try { const j = JSON.parse(out.trim() || '[]'); arr = Array.isArray(j) ? j : [j]; } catch { }
-  return arr.filter(x => x && x.ext && x.name)
-    .map(x => ({
-      ext: String(x.ext).toLowerCase(),
-      name: String(x.name || x.ext),
-      kind: x.kind || 'null',
-      template: x.template || null,
-      data: x.data || null,
-      command: x.command || null,
-      icon: typeof x.icon === 'string' && /^[A-Za-z0-9+/=]+$/.test(x.icon) ? x.icon : '',
-    }))
-    .sort((a, b) => a.ext.localeCompare(b.ext));
+  const tmpPs1 = path.join(process.env.TEMP || '.', 'fn_shellnew_' + process.pid + '_' + Date.now() + '.ps1');
+  try {
+    fs.writeFileSync(tmpPs1, '\uFEFF' + SHELLNEW_QUERY_PS, 'utf8');
+    const proc = spawn('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', tmpPs1],
+      { windowsHide: true, creationFlags: PS_CREATION_FLAGS, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = await new Promise((resolve) => {
+      const chunks = [];
+      proc.stdout.on('data', (c) => chunks.push(c));
+      proc.once('error', () => resolve(''));
+      proc.once('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+    let rawJson = '';
+    const m = out.match(/__FN_JSON__([A-Za-z0-9+/=]+)/);
+    if (m) {
+      rawJson = Buffer.from(m[1], 'base64').toString('utf8');
+    } else {
+      rawJson = out.replace(/^\uFEFF/, '').trim();
+    }
+    let arr = [];
+    try { const j = JSON.parse(rawJson || '[]'); arr = Array.isArray(j) ? j : [j]; } catch { }
+    return arr.filter(x => x && x.ext && x.name)
+      .map(x => ({
+        ext: String(x.ext).toLowerCase(),
+        name: String(x.name || x.ext),
+        kind: x.kind || 'null',
+        template: x.template || null,
+        data: x.data || null,
+        command: x.command || null,
+        icon: typeof x.icon === 'string' && /^[A-Za-z0-9+/=]+$/.test(x.icon) ? x.icon : '',
+      }))
+      .sort((a, b) => a.ext.localeCompare(b.ext));
+  } finally {
+    try { fs.unlinkSync(tmpPs1); } catch {}
+  }
 }
 
 async function newfileTypesOp(res) {
