@@ -319,7 +319,16 @@ html-FileNest/
 
 ## Changelog
 
-**v2.7.1.0 (Latest)**
+**v2.7.2.0 (Latest)**
+
+  **Improvements**
+  - **Download and sharing no longer blocked by extension restrictions**: single-file downloads, archive entry downloads, multi-select zip downloads, and clipboard sharing now work for any allowed-path file regardless of `blockExecutables` or `allowedExtensions` (while system open, upload, rename, and Recycle Bin download restrictions remain enforced).
+  - **Cleaner local-mode UI**: when browsing on the local machine, download controls (preview pane download button, context-menu download for files and archive entries, and multi-select download-as-zip, along with fallback download hints) are hidden since downloading to the same machine is redundant.
+
+  **Fixes**
+  - **Garbled Chinese labels in the New file menu**: ShellNew registry enumeration now emits its JSON payload via a Base64-encoded UTF-8 sentinel over a temporary script, preventing Windows PowerShell's default CP936/GBK stdout encoding from corrupting non-ASCII file type names.
+
+**v2.7.1.0**
 
   **Improvements**
   - **Grouping preferences remembered across restarts**: toggling grouped view on/off and expanding or collapsing individual file groups are now persisted across sessions, so your layout is restored on the next launch.
