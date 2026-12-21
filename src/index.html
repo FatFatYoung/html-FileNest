@@ -2448,7 +2448,7 @@ body {
         },
         loadTextPrefix: tr('无法读取: '),
         preStyle: 'white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.6;padding:12px;color:var(--text);background:var(--bg-2);border-radius:6px;max-height:70vh;overflow:auto;margin:0;',
-        fallbackInfo: isRecycleItem(item)
+        fallbackInfo: (isRecycleItem(item) || IS_LOCAL)
           ? tr('压缩包内文件 · {s}', { s: formatSize(item.size) })
           : tr('压缩包内文件 · {s} · 点击下载按钮获取', { s: formatSize(item.size) })
       });
@@ -2587,12 +2587,12 @@ body {
         item._zip = item.path.substring(0, _s);
         item._zipEntry = item.path.substring(_s + 2);
       }
-      // —— 压缩包内文件：预览/下载/系统打开 ——
+      // —— 压缩包内文件：预览/下载（仅非本机）/系统打开（仅本机） ——
       if (item._zip) {
         if (item.type !== 'dir') {
           add(tr('预览'), '👁️', function () { previewFile(item); });
-          add(tr('下载'), '⬇', function () {
-            window.open('/api/archive-extract?path=' + enc(item._zip) + '&entry=' + enc(item._zipEntry), '_blank');
+          if (!IS_LOCAL) add(tr('下载'), '⬇', function () {
+            window.open('/api/archive-extract?path=' + enc(item._zip) + '&entry=' + enc(item._zipEntry) + '&download=1', '_blank');
           });
           if (IS_LOCAL) add(tr('用系统程序打开'), '🚀', function () { openWithSystem(item); });
 
@@ -2603,7 +2603,7 @@ body {
         // —— 普通文件/目录：完整操作 ——
         var sel = selectedItems();
         if (sel.length > 1) {
-          add(tr('打包下载'), '🗜️', function () { downloadZip(sel); });
+          if (!IS_LOCAL) add(tr('打包下载'), '🗜️', function () { downloadZip(sel); });
           if (canShare(sel)) add(tr('分享（{n} 个文件）', { n: sel.length }), '📤', function () { doShare(sel); });
           add(tr('批量重命名'), '🔤', function () { batchRename(sel); });
           sep();
@@ -2616,7 +2616,7 @@ body {
           add(tr('打开'), '📂', function () { openItem(item); });
         } else {
           add(tr('预览'), '👁️', function () { previewFile(item); });
-          add(tr('下载'), '⬇', function () {
+          if (!IS_LOCAL) add(tr('下载'), '⬇', function () {
             var a = document.createElement('a');
             a.href = '/api/raw?path=' + enc(item.path) + '&download=1';
             a.download = item.name;
@@ -3031,7 +3031,7 @@ body {
     var dlBtn = $('preview-download');
     if (favBtn) favBtn.style.display = isRec ? 'none' : '';
     if (openBtn) openBtn.style.display = (isRec || !IS_LOCAL) ? 'none' : '';
-    if (dlBtn) dlBtn.style.display = isRec ? 'none' : '';
+    if (dlBtn) dlBtn.style.display = (isRec || IS_LOCAL) ? 'none' : '';
     if (isRec || !favBtn) return;
     var fav = isFav(item.path);
     favBtn.textContent = fav ? '⭐' : '☆';
@@ -3042,7 +3042,7 @@ body {
   };
   $('preview-download').onclick = function () {
     var item = state.previewItem;
-    if (!item || isRecycleItem(item)) return;
+    if (!item || isRecycleItem(item) || IS_LOCAL) return;
     // 防御：path 含 :: 但 _zip 标记丢失时自动提取
     if (!item._zip && item.path && item.path.indexOf('::') > 0) {
       var _s = item.path.indexOf('::');
@@ -3051,7 +3051,7 @@ body {
     }
     var a = document.createElement('a');
     if (item._zip) {
-      a.href = '/api/archive-extract?path=' + enc(item._zip) + '&entry=' + enc(item._zipEntry);
+      a.href = '/api/archive-extract?path=' + enc(item._zip) + '&entry=' + enc(item._zipEntry) + '&download=1';
     } else {
       a.href = '/api/raw?path=' + enc(item.path) + '&download=1';
     }
@@ -3200,12 +3200,14 @@ body {
   });
 
   function init() {
-    // 非服务机客户端：探测 isLocal 并隐藏/禁用系统打开类入口（2026-11-25）
+    // 探测 isLocal 并按模式同步预览窗格按钮可见性（本机隐藏下载，非本机隐藏系统打开，2026-12-20）
     apiGet('/ping').then(function (d) {
       IS_LOCAL = !!(d && d.isLocal === true);
+      var po = document.getElementById('preview-open');
+      var pd = document.getElementById('preview-download');
+      if (po) po.style.display = IS_LOCAL ? '' : 'none';
+      if (pd) pd.style.display = IS_LOCAL ? 'none' : '';
       if (!IS_LOCAL) {
-        var po = document.getElementById('preview-open');
-        if (po) po.style.display = 'none';
         var lv0 = document.getElementById('logo-ver');
         if (lv0) lv0.classList.remove('can-check');   // 非本机客户端隐藏更新入口
       }

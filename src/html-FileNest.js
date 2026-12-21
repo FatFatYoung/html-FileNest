@@ -31,7 +31,7 @@ process.on('uncaughtException', (err) => {
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '64';
 
 const APP_NAME    = 'html-FileNest';
-const SERVICE_VER = '2.7.1.0';
+const SERVICE_VER = '2.7.1.1';
 const HOST        = '127.0.0.1';  // 仅用于自家端口探活（portOpen）；实际监听绑定见 runServer() 的 bindHost，随 lan_mode 切换
 // 提权重启护栏（2026-12-06）：Start-Process -Verb RunAs 不继承环境变量，FIN_INSTALL_DIR
 // 会在 UAC 提权后丢失导致回落默认安装目录（沙箱/换手续链事故根因之一）。elevateSelf 用
@@ -3205,24 +3205,24 @@ function applyActiveContentGuard(headers, ext) {
 // —— 多格式压缩包提取单个文件 ——
 async function archiveExtract(req, res, q, cfg) {
   const file = resolveAllowedPath(q.path, cfg, { trashRead: true });
-  if (isRecycleChild(file) && (q.download === '1' || q.download === 'true')) {
+  const dl = q.download === '1' || q.download === 'true';
+  if (isRecycleChild(file) && dl) {
     return sendJson(res, 403, { ok: false, error: 'recycle bin items cannot be downloaded' });
   }
   const entry = String(q.entry || '');
   if (!entry) throw new Error('missing entry');
-  for (const p of [entry, file]) {
-    const extCheck = checkExtension(p, cfg);
-    if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
-  }
   const data = await extractEntryFromArchive(file, entry);
   // 猜测 MIME：复用 getMime 全量表（#15，此前独立简表缺 20+ 种类型）
   const mime = getMime(path.extname(entry).toLowerCase().slice(1));
+  const disp = dl
+    ? 'attachment; filename*=UTF-8\'\'' + encodeURIComponent(path.basename(entry))
+    : 'inline; filename="' + path.basename(entry).replace(/[^\x20-\x7e]/g, '_') + '"; filename*=UTF-8\'\'' + encodeURIComponent(path.basename(entry));
   const headers = {
     'Content-Type': mime,
     'Content-Length': data.length,
-    'Content-Disposition': 'inline; filename="' + path.basename(entry).replace(/[^\x20-\x7e]/g, '_') + '"; filename*=UTF-8\'\'' + encodeURIComponent(path.basename(entry))
+    'Content-Disposition': disp
   };
-  applyActiveContentGuard(headers, path.extname(entry));   // 活动内容强制下载（安全审查 F3）
+  if (!dl) applyActiveContentGuard(headers, path.extname(entry));   // 预览活动内容防护；显式下载保持 attachment
   res.writeHead(200, headers);
   res.end(data);
 }
@@ -4193,11 +4193,6 @@ function streamFile(req, res, q, cfg) {
   return new Promise(async (resolve, reject) => {
     try {
       const file = resolveAllowedPath(q.path, cfg, { trashRead: true });
-      const extCheck = checkExtension(file, cfg);
-      if (!extCheck.ok) {
-        sendJson(res, 403, { ok: false, error: extCheck.reason });
-        return resolve();
-      }
       const st = await fs.promises.stat(file);
       if (!st.isFile()) throw new Error('not a file');
 
@@ -6876,12 +6871,11 @@ async function shareCopyOp(req, res, data, cfg) {
   const raw = Array.isArray(data.paths) ? data.paths : [];
   if (!raw.length || raw.length > 50) return sendJson(res, 400, { ok: false, error: 'bad paths' });
   // 路径安全：黑名单/越界/危险字符/压缩包虚拟路径全拒；目录拒（拍板 4：文件夹不参与分享）
+  // 分享与下载不对受限后缀名做拦截（2026-12-20 拍板），仅做路径安全与类型校验
   const files = [];
   for (const p0 of raw) {
     const p = String(p0 || '');
     if (!p || p.indexOf('::') >= 0) return sendJson(res, 400, { ok: false, error: 'archive entries not shareable' });
-    const extCheck = checkExtension(p, cfg);
-    if (!extCheck.ok) return sendJson(res, 403, { ok: false, error: extCheck.reason });
     if (hasUnsafeName(p)) return sendJson(res, 400, { ok: false, error: 'invalid characters in path' });
     const full = resolveAllowedPath(p, cfg);
     const st = fs.statSync(full);
