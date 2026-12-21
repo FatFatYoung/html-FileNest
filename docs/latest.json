@@ -1,17 +1,17 @@
 {
   "schema": 1,
   "name": "html-FileNest",
-  "version": "2.7.1.0",
-  "pub_date": "2026-12-20",
-  "notes": "### Improvements\n- **Grouping preferences remembered across restarts**: toggling grouped view on/off and expanding or collapsing individual file groups are now persisted across sessions, so your layout is restored on the next launch.\n- **Favorites-aware background scanning**: when favorites exist at startup, the background indexer scans only your favorite folders instead of walking every drive on the machine, and refreshes them every 60 minutes while idle (falling back to a full scan only when there are no favorites). Entering any subfolder still cancels the active background scan immediately.\n- **Faster cold directory enumeration and sorting**: on Windows, cold directory listings and background scans now read file names, sizes, and timestamps in a single `FindFirstFileExW` pass (with automatic `fs` fallback) instead of calling `stat` on every file, and reuse a cached `Intl.Collator` for sorting. A one-time startup log marker (`dirEnum: win32 (FindFirstFileExW)` / `dirEnum: fs-fallback`) reports which path is active.\n\n### Fixes\n- **Preview open/close grid jump**: opening, closing, or resizing the preview panel now re-packs the virtual file grid against the target width immediately instead of lagging behind the CSS width transition and shifting selection on the next render.\n- **Duplicate installer progress window on UAC elevation**: the installer now forwards `--fin-ui-spawned` across UAC elevation so the elevated process does not spawn a second progress window.\n- **Recycle Bin preview restrictions**: the preview pane hides favorite, download, and open-with-system-handler buttons for Recycle Bin items, and the backend also blocks downloading or system-opening Recycle Bin files while keeping inline preview working.\n- **Favorite thumbnails preserved across auto-cleanup**: automatic cache cleanup keeps thumbnails for files inside your favorite folders as long as the source file still exists (only removing them once the source file is deleted), while non-favorite cache entries continue to expire according to `cacheMaxAgeHours`.\n- **No flashing PowerShell console windows**: all background PowerShell invocations now pass Win32 `CREATE_NO_WINDOW` (`0x08000000`) and `-NonInteractive`, and certificate generation and removal during install/uninstall now run natively via the embedded `uihost.exe` helper without spawning PowerShell.\n\n### Assets\n| File | SHA256 |\n|---|---|\n| `html-FileNest-2.7.1.0-x64.exe` | `3d6e69fd54c35a2b631cade168ef373bbe6d15fe14decba45b5ee94f23008a54` |",
+  "version": "2.7.2.0",
+  "pub_date": "2026-12-21",
+  "notes": "### Improvements\n- **Download and sharing no longer blocked by extension restrictions**: single-file downloads, archive entry downloads, multi-select zip downloads, and clipboard sharing now work for any allowed-path file regardless of `blockExecutables` or `allowedExtensions` (while system open, upload, rename, and Recycle Bin download restrictions remain enforced).\n- **Cleaner local-mode UI**: when browsing on the local machine, download controls (preview pane download button, context-menu download for files and archive entries, and multi-select download-as-zip, along with fallback download hints) are hidden since downloading to the same machine is redundant.\n\n### Fixes\n- **Garbled Chinese labels in the New file menu**: ShellNew registry enumeration now emits its JSON payload via a Base64-encoded UTF-8 sentinel over a temporary script, preventing Windows PowerShell's default CP936/GBK stdout encoding from corrupting non-ASCII file type names.\n\n### Assets\n| File | SHA256 |\n|---|---|\n| `html-FileNest-2.7.2.0-x64.exe` | `1a3d7329548f4c74e55d882f664f5ae8d7ce73c0515a6f18fc97d4116aaac6c0` |",
   "downloads": [
     {
       "os": "windows",
       "arch": "x64",
-      "url": "https://github.com/FatFatYoung/html-FileNest/releases/download/v2.7.1.0/html-FileNest-2.7.1.0-x64.exe",
+      "url": "https://github.com/FatFatYoung/html-FileNest/releases/download/v2.7.2.0/html-FileNest-2.7.2.0-x64.exe",
       "mirrors": [],
-      "sha256": "3d6e69fd54c35a2b631cade168ef373bbe6d15fe14decba45b5ee94f23008a54",
-      "size": 149942272
+      "sha256": "1a3d7329548f4c74e55d882f664f5ae8d7ce73c0515a6f18fc97d4116aaac6c0",
+      "size": 149943296
     }
   ]
 }
