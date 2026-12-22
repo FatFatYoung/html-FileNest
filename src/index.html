@@ -397,7 +397,7 @@ body {
       <span class="title" id="preview-title"></span>
       <button class="icon-btn" id="preview-fav" title="收藏到首页" data-i18n-title="收藏到首页">☆</button>
       <button class="icon-btn" id="preview-open" title="用系统程序打开" data-i18n-title="用系统程序打开">🚀</button>
-      <button class="icon-btn" id="preview-download" title="下载" data-i18n-title="下载">⬇</button>
+      <button class="icon-btn" id="preview-download" title="下载" data-i18n-title="下载"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
       <button class="icon-btn" id="preview-delete" title="删除" data-i18n-title="删除">🗑️</button>
       <button class="icon-btn" id="preview-close" title="关闭" data-i18n-title="关闭">✕</button>
     </header>
@@ -3202,7 +3202,9 @@ body {
   function init() {
     // 探测 isLocal 并按模式同步预览窗格按钮可见性（本机隐藏下载，非本机隐藏系统打开，2026-12-20）
     apiGet('/ping').then(function (d) {
-      IS_LOCAL = !!(d && d.isLocal === true);
+      var nextLocal = !!(d && d.isLocal === true);
+      var changed = (IS_LOCAL !== nextLocal);
+      IS_LOCAL = nextLocal;
       var po = document.getElementById('preview-open');
       var pd = document.getElementById('preview-download');
       if (po) po.style.display = IS_LOCAL ? '' : 'none';
@@ -3213,6 +3215,10 @@ body {
       }
       var lvt = document.getElementById('logo-ver-text');
       if (lvt && d && d.version) lvt.textContent = 'v' + d.version;
+      if (changed) {
+        if (state.previewItem && typeof updatePreviewFavBtn === 'function') updatePreviewFavBtn();
+        if (typeof renderList === 'function') renderList();
+      }
     }).catch(function () {});
 
     loadFavorites();

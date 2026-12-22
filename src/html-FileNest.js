@@ -809,9 +809,15 @@ function isAllowedHostHeader(h) {
   } catch {}
   return false;
 }
-// 请求来源是否服务机本机：回环（含 IPv4-mapped IPv6 归一化）+ 任一本网卡 IP。
-// 当 TCP 对端为本机回环反代（如 PortPier / Nginx / frpc）且携带代理转发头时，取首个合法客户端 IP
-// 再判是否本机（与 PortPier 口径一致）；外部直连忽略任何代理头，防止伪造绕过。
+// 请求来源是否服务机本机（用于区分“本机模式隐藏下载”与“局域网/远程非本机显示下载”）：
+// 1. lan_mode:false（仅监听 127.0.0.1）→ 一律本机；
+// 2. 外部/局域网直连（TCP 对端非回环且非本机网卡 IP）→ 必为非本机，忽略任何客户端可伪造的代理头防绕过；
+// 3. 对端为回环（127.0.0.1 / ::1）或本机网卡 IP 时：
+//    - 若携带合法代理客户端 IP 头（X-Real-Ip / CF-Connecting-IP / True-Client-IP / X-Forwarded-For / Forwarded），按该真实客户端 IP 判定；
+//    - 若携带网关/反代头（x-gateway-user / via / x-forwarded-*）→ 经本机网关/反代接入，判为非本机；
+//    - 若 Host 为回环地址（127.0.0.1 / localhost / ::1）→ 真正本机访问，判为本机；
+//    - 若 Host 非回环但端口与本服务实际监听端口不同（如本机接管口转发至本服务），或主机名非本机网卡/机器名 → 经本机反代接入，判为非本机；
+//    - 其余（本机直连自身网卡 IP + 自身监听端口，无反代/网关键）→ 判为本机。
 function normalizeIp(ip) {
   if (!ip) return '';
   let s = String(ip).trim().toLowerCase();
@@ -836,6 +842,36 @@ function isOwnInterfaceIp(ip) {
     }
   } catch {}
   return false;
+}
+
+function parseHostHeader(h) {
+  const s = String(h || '').trim().toLowerCase();
+  if (!s) return { host: '', port: '' };
+  const v6 = s.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (v6) return { host: v6[1].trim(), port: v6[2] || '' };
+  const idx = s.lastIndexOf(':');
+  if (idx > 0 && /^\d+$/.test(s.slice(idx + 1))) {
+    return { host: s.slice(0, idx).trim(), port: s.slice(idx + 1) };
+  }
+  return { host: s, port: '' };
+}
+
+function isLoopbackHost(h) {
+  if (!h) return false;
+  return isLoopbackIp(normalizeIp(h));
+}
+
+function hasProxyOrGatewayHeaders(req) {
+  const hdrs = req && req.headers;
+  if (!hdrs) return false;
+  return !!(
+    hdrs['x-gateway-user'] ||
+    hdrs['x-forwarded-host'] ||
+    hdrs['x-forwarded-proto'] ||
+    hdrs['x-forwarded-port'] ||
+    hdrs['via'] ||
+    hdrs['forwarded']
+  );
 }
 
 function extractProxyClientIp(req) {
@@ -867,13 +903,33 @@ function extractProxyClientIp(req) {
 }
 
 function isLocalRequest(req) {
-  const peer = normalizeIp(req && req.socket && req.socket.remoteAddress);
-  if (isLoopbackIp(peer)) {
-    const proxyIp = extractProxyClientIp(req);
-    if (proxyIp) return isLoopbackIp(proxyIp) || isOwnInterfaceIp(proxyIp);
-    return true;
+  if (!req) return false;
+  const cfg = loadConfig();
+  if (!cfg.lan_mode) return true;
+
+  const peer = normalizeIp(req.socket && req.socket.remoteAddress);
+  const isTrustedPeer = isLoopbackIp(peer) || isOwnInterfaceIp(peer);
+  if (!isTrustedPeer) return false;
+
+  const proxyIp = extractProxyClientIp(req);
+  if (proxyIp) {
+    return isLoopbackIp(proxyIp) || isOwnInterfaceIp(proxyIp);
   }
-  return isOwnInterfaceIp(peer);
+
+  if (hasProxyOrGatewayHeaders(req)) return false;
+
+  const parsedHost = parseHostHeader(req.headers && req.headers.host);
+  const localPort = String((req.socket && req.socket.localPort) || '');
+  if (parsedHost.host) {
+    if (isLoopbackHost(parsedHost.host)) return true;
+    if (parsedHost.port && localPort && parsedHost.port !== localPort) return false;
+    const hostNorm = normalizeIp(parsedHost.host);
+    if (!isOwnInterfaceIp(hostNorm) && hostNorm !== os.hostname().toLowerCase()) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 // 局域网模式显示地址（部署消息/启动日志用）：首个非回环 IPv4
@@ -1078,6 +1134,9 @@ function _handleRequestImpl(req, res) {
     return sendJson(res, 200, {
       ok: true, service: APP_NAME, name: APP_NAME, version: SERVICE_VER, pid: process.pid,
       isLocal: isLocalRequest(req),
+      remoteIp: normalizeIp(req.socket && req.socket.remoteAddress),
+      host: String((req.headers && req.headers.host) || ''),
+      localPort: (req.socket && req.socket.localPort) || 0,
       ports: cfg.ports,
       sources: Object.keys(cfg.sources),
       mode: cfg.mode,
