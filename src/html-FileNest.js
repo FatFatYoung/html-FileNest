@@ -810,20 +810,70 @@ function isAllowedHostHeader(h) {
   return false;
 }
 // 请求来源是否服务机本机：回环（含 IPv4-mapped IPv6 归一化）+ 任一本网卡 IP。
-// 用途：/ping 供前端判定“当前访问者是否本机”，非本机客户端隐藏/禁用系统打开类功能（2026-11-25）
-function isLocalRequest(req) {
-  let a = String((req.socket && req.socket.remoteAddress) || '').toLowerCase();
-  if (a.startsWith('::ffff:')) a = a.slice(7);
-  if (a === '127.0.0.1' || a === '::1' || a === 'localhost') return true;
+// 当 TCP 对端为本机回环反代（如 PortPier / Nginx / frpc）且携带代理转发头时，取首个合法客户端 IP
+// 再判是否本机（与 PortPier 口径一致）；外部直连忽略任何代理头，防止伪造绕过。
+function normalizeIp(ip) {
+  if (!ip) return '';
+  let s = String(ip).trim().toLowerCase();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1).trim();
+  if (s.startsWith('::ffff:')) s = s.slice(7);
+  if (s === '0:0:0:0:0:0:0:1') return '::1';
+  return s;
+}
+
+function isLoopbackIp(ip) {
+  return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost' || /^127\.\d+\.\d+\.\d+$/.test(ip);
+}
+
+function isOwnInterfaceIp(ip) {
+  if (!ip) return false;
   try {
     const ifs = os.networkInterfaces();
     for (const name of Object.keys(ifs)) {
       for (const it of ifs[name] || []) {
-        if (String(it.address).toLowerCase() === a) return true;
+        if (normalizeIp(it.address) === ip) return true;
       }
     }
   } catch {}
   return false;
+}
+
+function extractProxyClientIp(req) {
+  const hdrs = req && req.headers;
+  if (!hdrs) return '';
+  const single = ['x-real-ip', 'cf-connecting-ip', 'true-client-ip'];
+  for (const h of single) {
+    const raw = hdrs[h];
+    if (!raw) continue;
+    const cand = normalizeIp(String(Array.isArray(raw) ? raw[0] : raw));
+    if (cand && net.isIP(cand)) return cand;
+  }
+  const xff = hdrs['x-forwarded-for'];
+  if (xff) {
+    for (const part of String(Array.isArray(xff) ? xff[0] : xff).split(',')) {
+      const cand = normalizeIp(part);
+      if (cand && net.isIP(cand)) return cand;
+    }
+  }
+  const fwd = hdrs['forwarded'];
+  if (fwd) {
+    const m = String(Array.isArray(fwd) ? fwd[0] : fwd).match(/for="?\[?([^;\],"\s]+)\]?"?/i);
+    if (m) {
+      const cand = normalizeIp(m[1]);
+      if (cand && net.isIP(cand)) return cand;
+    }
+  }
+  return '';
+}
+
+function isLocalRequest(req) {
+  const peer = normalizeIp(req && req.socket && req.socket.remoteAddress);
+  if (isLoopbackIp(peer)) {
+    const proxyIp = extractProxyClientIp(req);
+    if (proxyIp) return isLoopbackIp(proxyIp) || isOwnInterfaceIp(proxyIp);
+    return true;
+  }
+  return isOwnInterfaceIp(peer);
 }
 
 // 局域网模式显示地址（部署消息/启动日志用）：首个非回环 IPv4
