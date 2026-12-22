@@ -327,6 +327,7 @@ html-FileNest/
 
   **Fixes**
   - **Garbled Chinese labels in the New file menu**: ShellNew registry enumeration now emits its JSON payload via a Base64-encoded UTF-8 sentinel over a temporary script, preventing Windows PowerShell's default CP936/GBK stdout encoding from corrupting non-ASCII file type names.
+  - **Download button hidden for non-local clients in LAN mode**: `isLocalRequest()` now resolves the real client IP from reverse-proxy headers (`X-Real-Ip`, `CF-Connecting-IP`, `True-Client-IP`, `X-Forwarded-For`, `Forwarded`) on both loopback and own-interface connections, detects locally proxied/taken-over requests (gateway/proxy headers or non-listen-port `Host`) so LAN clients always receive `isLocal: false` and see the preview-pane download button (now a crisp inline SVG icon) and context-menu download actions, and re-syncs preview/list visibility immediately when `/ping` resolves.
 
 **v2.7.1.0**
 
