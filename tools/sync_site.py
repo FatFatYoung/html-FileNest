@@ -7,7 +7,7 @@
 #   校验值优先取 GitHub API 的 asset.digest（页面 sha256 标签同源），
 #   .sha256 附件 > 正文哈希行仅作兜底。
 #   --push 时 git add/commit/push 一条龙（默认只写文件不推；CI 由 workflow 提交）。
-import json, os, re, sys, urllib.request
+import json, os, re, sys, time, urllib.request
 
 REPO = 'FatFatYoung/html-FileNest'
 API = 'https://api.github.com/repos/' + REPO
@@ -18,8 +18,16 @@ DOCS = os.path.join(REPO_DIR, 'docs')
 H = {'User-Agent': 'sync-site', 'Accept': 'application/vnd.github+json'}
 
 
-def get(url):
-    return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=H), timeout=30))
+def get(url, retries=3):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=H), timeout=30))
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+    raise last_err
 
 
 def asset_sha(asset):
@@ -63,6 +71,9 @@ def main():
                 exe = a
                 break
     if not exe:
+        if '--skip-if-no-asset' in sys.argv:
+            print('SKIP no exe asset in ' + latest['tag_name'] + ' yet (upload may still be in progress)')
+            sys.exit(0)
         print('ERR no exe asset in ' + latest['tag_name']); sys.exit(1)
 
     sha = ''
