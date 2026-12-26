@@ -89,22 +89,12 @@ JS_BUNDLED = JS_BUNDLED.replace(
   JSON.stringify(uhB64)
 );
 
-// 编译产物标记：阻止 Bun 将开发机绝对路径烘焙进 __dirname
-JS_BUNDLED = JS_BUNDLED.replace(
-  '__IS_COMPILED_EXE__',
-  'true'
-);
-
 // 写临时文件编译
 const TMP = './src/_build_tmp.js';
 writeFileSync(TMP, JS_BUNDLED, 'utf8');
 
 await Bun.build({
   entrypoints: [TMP],
-  define: {
-    __dirname: '""',
-    __filename: '""',
-  },
   compile: {
     outfile: "./dist/html-FileNest.exe",
     windows: {

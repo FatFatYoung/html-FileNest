@@ -1861,9 +1861,8 @@ function _handleRequestImpl(req, res) {
 }
 
 // ============ UI 页面加载（index.html 独立文件，带 mtime 缓存） ============
-// 查找顺序：优先 INSTALL_DIR，其次 exe 同目录，最后开发期脚本目录（编译产物不烘焙构建机绝对路径）
-const IS_COMPILED_EXE = typeof __IS_COMPILED_EXE__ !== 'undefined' ? !!__IS_COMPILED_EXE__ : false;
-const DEV_SCRIPT_DIR = (!IS_COMPILED_EXE && typeof __dirname !== 'undefined') ? __dirname : '';
+// 查找顺序：优先 INSTALL_DIR，其次 exe 同目录，最后开发期脚本目录（不使用裸 __dirname，避免编译产物烘焙构建机绝对路径）
+const DEV_SCRIPT_DIR = /html-FileNest\.exe$/i.test(process.execPath) ? '' : path.dirname(path.resolve(process.argv[1] || '.'));
 function findUIDirCandidates() {
   const list = [
     path.join(path.dirname(process.execPath), 'index.html') // exe 自身旁边
