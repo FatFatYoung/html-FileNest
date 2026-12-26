@@ -236,8 +236,7 @@ function normalizeConfig(cfg) {
 }
 
 // ============ 部署 ============
-// 强制清除 Windows 只读/系统/隐藏属性、必要时 takeown 夺取所有权并恢复/授予管理员完全控制权限
-// （彻底根治旧版 /inheritance:r ACL、旧所有者或只读锁导致的 EPERM 删除/改名/覆盖失败）
+// 强制清除 Windows 只读/系统/隐藏属性、必要时 takeown 夺取所有权、移除显式 Deny 项并恢复/授予管理员完全控制权限
 function clearFileAttrsAndAcl(p, isDir) {
   if (!p || process.platform !== 'win32') return;
   try {
@@ -247,16 +246,18 @@ function clearFileAttrsAndAcl(p, isDir) {
   } catch {}
   try { spawnSync('attrib', ['-R', '-S', '-H', p], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }); } catch {}
   try {
-    // 先强制夺取所有权给内置 Administrators（/A），防止旧文件所有者非当前账号导致 icacls/unlink/rename 报 EPERM
+    // 先强制夺取所有权给内置 Administrators（/A）
     spawnSync('takeown', ['/F', p, '/A', ...(isDir ? ['/R', '/D', 'Y'] : [])], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   } catch {}
   try {
     if (isDir) {
       spawnSync('icacls', [p, '/reset', '/T', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
-      spawnSync('icacls', [p, '/grant:r', '*S-1-5-32-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-3-0:(OI)(CI)F', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('icacls', [p, '/remove:d', 'Everyone', '/remove:d', 'Users', '/remove:d', 'Administrators', '/remove:d', 'SYSTEM', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('icacls', [p, '/grant:r', 'SYSTEM:(OI)(CI)F', '/grant:r', 'Administrators:(OI)(CI)F', '/grant:r', 'CREATOR OWNER:(OI)(CI)F', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
     } else {
       spawnSync('icacls', [p, '/reset', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
-      spawnSync('icacls', [p, '/grant:r', '*S-1-5-32-18:F', '*S-1-5-32-544:F', '*S-1-3-0:F', '*S-1-5-32-545:RX', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('icacls', [p, '/remove:d', 'Everyone', '/remove:d', 'Users', '/remove:d', 'Administrators', '/remove:d', 'SYSTEM', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('icacls', [p, '/grant:r', 'SYSTEM:F', '/grant:r', 'Administrators:F', '/grant:r', 'CREATOR OWNER:F', '/grant:r', 'Users:RX', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
     }
   } catch {}
 }
@@ -451,7 +452,7 @@ async function uninstallProduct(name, knownDir) {
       const explicit = dir === knownDir || dir === INSTALL_DIR;
       if (!explicit && path.win32.basename(dir).toLowerCase() !== name.toLowerCase()) continue;
       if (!fs.existsSync(dir)) continue;
-      clearFileAttrsAndAcl(dir, false);
+      clearFileAttrsAndAcl(dir, true);
       for (const f of fs.readdirSync(dir)) {
         if (keep.indexOf(f.toLowerCase()) >= 0) continue;
         const full = path.join(dir, f);
@@ -886,14 +887,14 @@ function grantInstallDirDataAcl() {
   try {
     const cacheDir = path.join(INSTALL_DIR, 'cache');
     if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
-    spawnSync('icacls', [cacheDir, '/grant', '*S-1-5-32-545:(OI)(CI)M', '/T', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+    spawnSync('icacls', [cacheDir, '/grant', 'Users:(OI)(CI)M', '/T', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
   } catch {}
   try {
     // 若 file-index.db 已存在，仅对该索引库文件（及 wal/shm）授予 Users 修改权限，不破坏程序文件继承
     for (const dbName of ['file-index.db', 'file-index.db-wal', 'file-index.db-shm', 'favorites.json', 'upload-journal.json']) {
       const fp = path.join(INSTALL_DIR, dbName);
       if (fs.existsSync(fp)) {
-        spawnSync('icacls', [fp, '/grant', '*S-1-5-32-545:M', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+        spawnSync('icacls', [fp, '/grant', 'Users:M', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
       }
     }
   } catch {}
@@ -8107,25 +8108,22 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 function isAdmin() {
-  // 100% 真实检查当前进程令牌是否处于已启用（非 UAC deny-only）的 BUILTIN\Administrators 组：
-  // 严禁用 `net localgroup Administrators`（Windows 10/11 下普通/未提权账户可能误返回 0 导致跳过 UAC 引发 EPERM）
+  // 100% 免疫中英文/GBK/UTF-8 编码差异的真管理员（High IL）判定：
+  // 1) 优先使用 .NET WindowsPrincipal.IsInRole(Administrator)，纯 ASCII 输出 True/False，
+  //    普通用户与 UAC 未提权管理员（Medium IL）均返回 False，仅真正 High IL 管理员返回 True；
+  // 2) 兜底使用写入 C:\Windows\System32 受保护系统目录探针（普通用户/未提权管理员必失败）。
   try {
-    const r = spawnSync('whoami', ['/groups'], { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, timeout: 5000 });
-    if (r && r.status === 0 && r.stdout) {
-      const lines = String(r.stdout).split(/\r?\n/);
-      for (const ln of lines) {
-        if (ln.indexOf('S-1-5-32-544') >= 0) {
-          const low = ln.toLowerCase();
-          if (low.indexOf('deny') < 0 && low.indexOf('拒绝') < 0) return true;
-          return false;
-        }
-      }
-      return false;
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-Command', "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"],
+      { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, timeout: 8000 });
+    if (r && r.status === 0 && r.stdout != null) {
+      const s = String(r.stdout).trim().toLowerCase();
+      if (s === 'true') return true;
+      if (s === 'false') return false;
     }
   } catch {}
-  // 兜底：实测写入受保护系统临时目录（普通用户无权写入）
   try {
-    const probe = path.join(process.env.SystemRoot || 'C:\\Windows', 'Temp', '.fn_adm_' + process.pid + '.tmp');
+    const probe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', '.fn_adm_' + process.pid + '.tmp');
     fs.writeFileSync(probe, '1');
     fs.unlinkSync(probe);
     return true;
