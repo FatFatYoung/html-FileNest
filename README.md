@@ -84,10 +84,10 @@ pkg src/html-FileNest.js --targets node18-win-x64 --output dist/html-FileNest.ex
 ### 2. Deploy
 
 Send `html-FileNest.exe` to the target machine and double-click. It will automatically:
-- Copy itself to `C:\html-FileNest\`
+- Copy itself to `C:\html-FileNest\` (if double-clicked directly from a UNC share or mapped network drive, it first stages itself locally in `%TEMP%` before elevation)
 - Deploy `index.html` to `C:\html-FileNest\index.html` (auto-extracted from the exe; edit this file to customize the UI)
-- Generate `config.json` and a self-signed HTTPS certificate
-- Create a scheduled task (auto-start on login)
+- Generate `config.json` and a self-signed HTTPS certificate (skipped when `ports.https` is `0`)
+- Create a scheduled task (auto-start on login) and configure least-privilege ACLs on data/cache directories
 - Start the service and open a confirmation dialog
 
 ### 3. Open the File Manager
@@ -128,16 +128,17 @@ All API endpoints are protected by a webpage allowlist: the app's own UI origin 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/roots` | List configured root directories |
-| GET | `/api/drives` | List available drives (A–Z) |
+| GET | `/api/drives` | List available drives (A–Z) and network share host roots; pass `?refresh=1` to force-refresh cached network share discovery |
 | GET | `/api/desktop` | List the user's Desktop folder (path + entries) |
-| GET | `/api/ls?path=<dir>&sort=<key>&asc=<0-1>&fast=<0-1>` | List directory contents; sort=key is name/size/mtime/type, asc=0 or 1 (source-side sort), fast=1 skips per-file stat |
-| GET | `/api/stat?path=<abs>` | Get file/directory metadata |
+| GET | `/api/ls?path=<dir>&sort=<key>&asc=<0-1>&fast=<0-1>` | List directory contents; sort=key is name/size/mtime/ctime/type, asc=0 or 1 (source-side sort), fast=1 skips per-file stat |
+| GET | `/api/stat?path=<abs>` | Get file/directory metadata (including SMB-safe creation time `ctime`) |
 | POST | `/api/stat-batch` | Batched stat lookup `{paths: []}` (max 2000 per request, read-only) |
 | GET | `/api/raw?path=<abs>` | Stream file content (supports Range) |
 | GET | `/api/raw?path=<abs>&download=1` | Download file as attachment |
 | GET | `/api/read?path=<abs>` | Read text file content (max 5 MB) |
 | GET | `/api/office-preview?path=<abs>` | Office/Design preview (doc/docx/xls/xlsx/ppt/pptx/psd/psb/ai) |
-| GET | `/api/thumb?path=<abs>` | Low-res thumbnail (64px-edge JPEG) for images/PSD/PSB/AI; SVG passthrough; `.lnk` shortcuts serve the target's Explorer icon (PNG 32px); 404 when none |
+| GET | `/api/thumb?path=<abs>&edge=<64-512>` | Thumbnail JPEG for images/PSD/PSB/AI (default 64px edge; optional `edge` up to 512px with cache preserved while the source file is unchanged); SVG passthrough; `.lnk` shortcuts serve the target's Explorer icon (PNG 32px); 404 when none |
+| GET | `/api/file-index?root=<dir>&ext=<list>&sub=<0-1>&q=<kw>&sort=<key>&asc=<0-1>&limit=<n>&offset=<n>&scan=<0-1>` | Generic read-only local SQLite index query (guarded by origin, token, roots, deniedPaths, and extension policies); returns indexed file rows with `mtime` and `ctime` |
 | GET | `/api/shortcut-info?path=<abs>` | Resolve a `.lnk` shortcut's real target (`kind`: dir/file/url). Directory and network-location targets (`\\server` host roots, `\\server\share` share roots) return `dir` — the manager navigates into them in place (host roots list their shares), matching the home page network-drive entry; file targets open by type. Roots/path-blacklist/extension policy applies to the target. If `.lnk` is listed in `blockedExtensions`, shortcuts are fully banned (open/preview/icon/create all reject) |
 | GET | `/api/archive-list?path=<abs>&subdir=<dir>` | List archive contents (ZIP/JAR/TAR/GZ/TGZ/RAR/7Z, virtual directory) |
 | GET | `/api/archive-extract?path=<abs>&entry=<name>` | Extract single file from archive (multi-format) |
@@ -193,6 +194,7 @@ Edit `C:\html-FileNest\config.json`:
   "cacheDir": "C:\\html-FileNest\\cache",
   "cacheMaxAgeHours": 24,
   "downloadTimeoutMs": 120000,
+  "updateCheck": true,
   "allowedHosts": [],
   "deniedPaths": [],
   "security": {
@@ -213,7 +215,8 @@ Edit `C:\html-FileNest\config.json`:
 | `allowedExtensions` | Whitelist of allowed extensions. Empty array = no restriction |
 | `deniedPaths` | Path blacklist: listed files/folders cannot be browsed, searched, read or modified (hidden from listings too). The app's own install directory is always denied (except the app-managed recycle bin, which stays readable for its preview/download; writes still blocked) |
 | `blockExecutables` | Reject executable files (default: true) |
-| `cacheMaxAgeHours` | Max age in hours before cached files and non-favorite thumbnails are removed by automatic cache cleanup (default: 24). Thumbnails belonging to files in your favorite folders are preserved during automatic cleanup for as long as the source file still exists (only removed once the source file is gone); manual `/cache/clear` still clears everything |
+| `cacheMaxAgeHours` | Max age in hours before cached files and non-favorite thumbnails are removed by automatic cache cleanup (default: 24). Thumbnails belonging to files in your favorite folders, as well as custom `edge` thumbnails whose source file still exists unchanged, are preserved during automatic cleanup; manual `/cache/clear` still clears everything |
+| `updateCheck` | Enable periodic and startup update checks against GitHub Releases (default: `true`). Set to `false` on air-gapped or LAN-only machines to disable update checks and polling cleanly |
 | `security.allowedOrigins` | Webpage allowlist for API callers. The app's own UI origin (localhost/127.0.0.1 on the configured ports; defaults 20000/20443; same-origin calls with matching `Host` included) is always allowed and not subject to the list; entries are full origins (`http://192.168.1.10`: exact scheme+host+port) or bare domains (`192.168.1.10`: exact hostname, any scheme/port); exact match only - no wildcards, no subdomain inheritance (`b.a.com` needs its own entry); empty list (default) rejects every other site; `Origin: null` is always rejected |
 | `security.requireLocalOrigin` | Only accept requests from localhost (default: true) |
 | `security.authToken` | Optional auth token checked on `/api/*` requests via the `x-auth-token` header. The non-`/api` routes (`/ping`, `/open`, `/exists`, `/reveal`, `/open-folder`, `/cache/clear`) do not check it - they are restricted to localhost instead |
@@ -243,11 +246,11 @@ Config values support `${VAR}` syntax for dynamic expansion:
 
 - **Customizable UI** — The UI is a standalone `index.html` file. Source at `src/index.html`; deployed to `C:\html-FileNest\index.html` on install and refreshed on upgrade. Edit the deployed file to personalize — restarting from the installed location never overwrites it (hot-reloads on refresh)
 - **Grid / List views** — Toggle between visual grid and detailed list
-- **Directory tree sidebar** — Clickable tree showing current path hierarchy and subdirectories; "All Locations" root node for quick return
+- **Directory tree sidebar** — Clickable tree showing current path hierarchy and subdirectories; "All Locations" root node for quick return; network shares are shown as host roots (`\\host`) rather than flattened sub-shares, with known shares merged when opening a host root
 - **Collapsible sidebar** — Collapse/expand the directory tree via the toolbar button or `Ctrl+B`; the choice is remembered across sessions
 - **Desktop entry** — The "All Locations" page shows a "Desktop" folder entry alongside the drives, opening the user's Desktop folder like any directory
 - **Filename search** — Press Enter to search file/folder names — the current folder first, then optionally continue into subfolders after a confirmation
-- **Sorting** — Sort by name, size, modified time, or type (ascending/descending); the choice is remembered across sessions
+- **Sorting** — Sort by name, size, modified time, created time, or type (ascending/descending); the choice is remembered across sessions
 - **Grouping** — Group files by category (folders, images, archives, and extensions) with collapsible group headers; both the grouping toggle and collapsed group states are remembered across sessions
 - **File preview** — Single-click to preview images, video, audio, PDF, text/code, Office (doc/docx/xls/xlsx/ppt/pptx), Design (PSD/PSB/AI); click archives (ZIP/JAR/TAR/GZ/RAR/7Z) to browse like a folder (navigate subdirectories, preview/download files inside); drag the left edge of the preview panel to resize
 - **Adaptive layout** — Filenames wrap naturally at any zoom level; list columns scale with font size
