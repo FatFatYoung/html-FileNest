@@ -236,7 +236,8 @@ function normalizeConfig(cfg) {
 }
 
 // ============ 部署 ============
-// 清除 Windows 只读/系统/隐藏属性并恢复/授予管理员完全控制权限（彻底消除 EPERM 覆盖/删除失败）
+// 强制清除 Windows 只读/系统/隐藏属性、必要时 takeown 夺取所有权并恢复/授予管理员完全控制权限
+// （彻底根治旧版 /inheritance:r ACL、旧所有者或只读锁导致的 EPERM 删除/改名/覆盖失败）
 function clearFileAttrsAndAcl(p, isDir) {
   if (!p || process.platform !== 'win32') return;
   try {
@@ -246,17 +247,30 @@ function clearFileAttrsAndAcl(p, isDir) {
   } catch {}
   try { spawnSync('attrib', ['-R', '-S', '-H', p], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }); } catch {}
   try {
+    // 先强制夺取所有权给内置 Administrators（/A），防止旧文件所有者非当前账号导致 icacls/unlink/rename 报 EPERM
+    spawnSync('takeown', ['/F', p, '/A', ...(isDir ? ['/R', '/D', 'Y'] : [])], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+  } catch {}
+  try {
     if (isDir) {
       spawnSync('icacls', [p, '/reset', '/T', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
-      spawnSync('icacls', [p, '/grant', '*S-1-5-32-544:(OI)(CI)F', '/grant', '*S-1-5-32-18:(OI)(CI)F', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('icacls', [p, '/grant:r', '*S-1-5-32-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-3-0:(OI)(CI)F', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
     } else {
       spawnSync('icacls', [p, '/reset', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
-      spawnSync('icacls', [p, '/grant', '*S-1-5-32-544:F', '/grant', '*S-1-5-32-18:F', '/grant', '*S-1-5-32-545:M', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('icacls', [p, '/grant:r', '*S-1-5-32-18:F', '*S-1-5-32-544:F', '*S-1-3-0:F', '*S-1-5-32-545:RX', '/C', '/Q'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
     }
   } catch {}
 }
 
-// 删除文件/目录，带清属性/重置 ACL 与重试（杀进程后文件句柄可能延迟释放；被禁继承 ACL 或只读属性清理后再删）
+// 构造单语错误对象（严格按 UI_LANG 输出纯中文或纯英文，杜绝中英混杂）
+function makeInstallErr(zhMsg, enMsg, rawErr) {
+  const e = new Error(UI_LANG === 1 ? enMsg : zhMsg);
+  e.zhMsg = zhMsg;
+  e.enMsg = enMsg;
+  e.rawCode = (rawErr && (rawErr.code || rawErr.message)) || '';
+  return e;
+}
+
+// 删除文件/目录，带清属性/夺权/重置 ACL 与重试
 async function removeWithRetry(p, isDir) {
   for (let i = 0; i < 8; i++) {
     try {
@@ -271,34 +285,66 @@ async function removeWithRetry(p, isDir) {
   return false;
 }
 
-// Windows 下健壮部署单文件到目标路径：清只读/修 ACL → 尝试删旧文件 → 删不掉则改名 .old.<ts> 腾位 → 多次重试拷贝 → 校验字节数
+// Windows 下健壮部署单文件到目标路径：先落同目录临时文件校验大小 → 解锁/删旧/改名腾位 → 原子改名替换
 async function deployFileRobust(src, dst) {
   const dstDir = path.dirname(dst);
+  const baseName = path.win32.basename(dst);
   if (!fs.existsSync(dstDir)) fs.mkdirSync(dstDir, { recursive: true });
-  clearFileAttrsAndAcl(dstDir, true);
+  clearFileAttrsAndAcl(dstDir, false);
   const srcSize = fs.statSync(src).size;
+
+  // 1) 先复制到同目录临时文件，确保新文件 100% 完整写入磁盘
+  const tmpNew = dstDir + '\\' + baseName + '.new.' + process.pid + '.' + Date.now();
+  let lastErr = null;
+  for (let i = 0; i < 6; i++) {
+    try {
+      if (fs.existsSync(tmpNew)) { clearFileAttrsAndAcl(tmpNew, false); try { fs.unlinkSync(tmpNew); } catch {} }
+      fs.copyFileSync(src, tmpNew);
+      if (fs.statSync(tmpNew).size !== srcSize) throw new Error('size mismatch');
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (i === 5) {
+        try { if (fs.existsSync(tmpNew)) fs.unlinkSync(tmpNew); } catch {}
+        throw makeInstallErr(
+          '无法写入安装目录文件（' + dst + '，错误：' + ((e && e.code) || (e && e.message) || 'EPERM') + '）。请确认已有管理员权限后重试。',
+          'Unable to write file (' + dst + ', error: ' + ((e && e.code) || (e && e.message) || 'EPERM') + '). Please run as Administrator and try again.',
+          e
+        );
+      }
+      await sleep(300);
+    }
+  }
+
+  // 2) 若目标已存在：强制清属性/夺权/重置 ACL → 删除 → 仍被锁则改名 .old.<pid>.<ts> 腾出原名
   if (fs.existsSync(dst)) {
     clearFileAttrsAndAcl(dst, false);
     const removed = await removeWithRetry(dst, false);
     if (!removed && fs.existsSync(dst)) {
-      // 目标仍被进程或杀软短暂锁定：Windows 允许对运行中 PE 文件同目录改名腾出原名
       const oldName = dst + '.old.' + process.pid + '.' + Date.now();
-      try {
-        fs.renameSync(dst, oldName);
-        sysLog('renamed locked target out of the way: ' + dst + ' -> ' + oldName);
-      } catch (re) {
-        sysLog('rename locked target failed (' + dst + '): ' + (re && re.message || re));
+      for (let k = 0; k < 5; k++) {
+        try {
+          if (k > 0) { clearFileAttrsAndAcl(dst, false); await sleep(400); }
+          fs.renameSync(dst, oldName);
+          sysLog('renamed locked target out of the way: ' + dst + ' -> ' + oldName);
+          break;
+        } catch (re) {
+          lastErr = re;
+        }
       }
     }
   }
-  let lastErr = null;
-  for (let i = 0; i < 8; i++) {
+
+  // 3) 将完整落盘的临时文件原子改名为正式目标路径（或直接拷贝兜底）
+  for (let i = 0; i < 6; i++) {
     try {
-      if (i > 0) {
-        clearFileAttrsAndAcl(dst, false);
-        await sleep(350);
+      if (fs.existsSync(dst)) { clearFileAttrsAndAcl(dst, false); await sleep(350); }
+      try {
+        fs.renameSync(tmpNew, dst);
+      } catch {
+        fs.copyFileSync(tmpNew, dst);
+        try { fs.unlinkSync(tmpNew); } catch {}
       }
-      fs.copyFileSync(src, dst);
       const st = fs.statSync(dst);
       if (st.size !== srcSize) throw new Error('size mismatch: ' + st.size + ' != ' + srcSize);
       return;
@@ -306,18 +352,13 @@ async function deployFileRobust(src, dst) {
       lastErr = e;
     }
   }
-  // 若仍失败，再尝试一次改名腾位并拷贝
-  if (fs.existsSync(dst)) {
-    try {
-      const oldName = dst + '.old.' + process.pid + '.' + Date.now();
-      fs.renameSync(dst, oldName);
-      fs.copyFileSync(src, dst);
-      if (fs.statSync(dst).size === srcSize) return;
-    } catch (e) { lastErr = e; }
-  }
-  const err = new Error('无法写入文件（' + dst + '）：' + ((lastErr && lastErr.message) || lastErr));
-  err.code = lastErr && lastErr.code;
-  throw err;
+  try { if (fs.existsSync(tmpNew)) fs.unlinkSync(tmpNew); } catch {}
+  const code = (lastErr && lastErr.code) || (lastErr && lastErr.message) || 'EPERM';
+  throw makeInstallErr(
+    '无法替换目标文件（' + dst + '，错误：' + code + '）。可能旧版程序仍在运行或缺少管理员权限，请关闭旧版程序并以管理员身份运行安装包。',
+    'Unable to replace file (' + dst + ', error: ' + code + '). The old version may still be running or Administrator privileges are required. Please close any running instance and run as Administrator.',
+    lastErr
+  );
 }
 
 // 彻底停止旧版服务进程与计划任务（taskkill + PowerShell 双兜底，防句柄未释放导致升级 EPERM）
@@ -325,29 +366,30 @@ async function stopProductProcesses(name) {
   // 1) 先停并删开机自启计划任务，防后台重拉
   try { spawnSync('schtasks', ['/end', '/tn', TASK_NAME], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }); } catch {}
   try { spawnSync('schtasks', ['/delete', '/tn', TASK_NAME, '/f'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true }); } catch {}
-  // 2) 强杀服务进程（排除自身 PID；非沙箱同时杀所有同名 exe 与引用 start.vbs 的 wscript 宿主）
+  // 2) 强杀服务进程（排除自身 PID；非沙箱同时杀所有同名 exe 与引用 start.vbs / html-FileNest 的 wscript 宿主）
   const selfPid = process.pid;
   if (!SANDBOX) {
     try {
-      spawnSync('taskkill', ['/F', '/IM', name + '.exe', '/FI', 'PID ne ' + selfPid], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      spawnSync('taskkill', ['/F', '/IM', name + '.exe', '/FI', 'PID ne ' + selfPid, '/T'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
     } catch {}
   }
   const psQ = s => "'" + String(s).replace(/'/g, "''") + "'";
   const vbsQ = psQ(VBS_PATH.toLowerCase());
+  const dirQ = psQ(INSTALL_DIR.toLowerCase());
   const killQ = SANDBOX
     ? "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter \"Name='" + name + ".exe'\" | " +
       "Where-Object { $_.ProcessId -ne " + selfPid + " -and $_.ExecutablePath -like " + psQ(INSTALL_DIR + '\\*') + " } | " +
       "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     : "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process | " +
       "Where-Object { ($_.Name -ieq '" + name + ".exe' -and $_.ProcessId -ne " + selfPid + ") -or " +
-      "($_.Name -ieq 'wscript.exe' -and $_.CommandLine -and $_.CommandLine.ToLower().Contains(" + vbsQ + ")) } | " +
+      "($_.Name -ieq 'wscript.exe' -and $_.CommandLine -and ($_.CommandLine.ToLower().Contains(" + vbsQ + ") -or $_.CommandLine.ToLower().Contains(" + dirQ + "))) } | " +
       "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
   const aliveQ = SANDBOX
     ? "$ErrorActionPreference='SilentlyContinue'; Write-Output (@(Get-CimInstance Win32_Process -Filter \"Name='" + name + ".exe'\" | " +
       "Where-Object { $_.ProcessId -ne " + selfPid + " -and $_.ExecutablePath -like " + psQ(INSTALL_DIR + '\\*') + " }).Count)"
     : "$ErrorActionPreference='SilentlyContinue'; Write-Output (@(Get-CimInstance Win32_Process | " +
       "Where-Object { ($_.Name -ieq '" + name + ".exe' -and $_.ProcessId -ne " + selfPid + ") -or " +
-      "($_.Name -ieq 'wscript.exe' -and $_.CommandLine -and $_.CommandLine.ToLower().Contains(" + vbsQ + ")) }).Count)";
+      "($_.Name -ieq 'wscript.exe' -and $_.CommandLine -and ($_.CommandLine.ToLower().Contains(" + vbsQ + ") -or $_.CommandLine.ToLower().Contains(" + dirQ + "))) }).Count)";
   try { runPS(killQ); } catch {}
   for (let i = 0; i < 15; i++) {
     let aliveTxt = null;
@@ -399,7 +441,7 @@ async function uninstallProduct(name, knownDir) {
   if (hadOld) logSlot('step2', '2. 正在清理旧版程序文件（保留原配置、证书与索引库）…', '2. Cleaning old program files (user config/certs/index kept)…');
   await stopProductProcesses(name);
   sysLog('old service stopped & autostart task removed');
-  // 2) 清安装目录程序文件（先清属性与 ACL，确保旧 exe/卸载器可被安全替换）
+  // 2) 清安装目录程序文件（先夺权+清属性+重置 ACL，确保旧 exe/卸载器可被安全替换）
   const keep = ['config.json', 'config.json.bak', 'favorites.json', 'recycle_bin', 'recycle_meta.json', 'upload-journal.json',
     'index.html', 'filenest.pfx', 'filenest.cer',
     'file-index.db', 'file-index.db-wal', 'file-index.db-shm'];
@@ -409,11 +451,12 @@ async function uninstallProduct(name, knownDir) {
       const explicit = dir === knownDir || dir === INSTALL_DIR;
       if (!explicit && path.win32.basename(dir).toLowerCase() !== name.toLowerCase()) continue;
       if (!fs.existsSync(dir)) continue;
-      clearFileAttrsAndAcl(dir, true);
+      clearFileAttrsAndAcl(dir, false);
       for (const f of fs.readdirSync(dir)) {
         if (keep.indexOf(f.toLowerCase()) >= 0) continue;
         const full = path.join(dir, f);
         const isDir = fs.statSync(full).isDirectory();
+        if (!isDir) clearFileAttrsAndAcl(full, false);
         if (!(await removeWithRetry(full, isDir))) {
           // 若核心 exe 仍被锁，尝试改名腾位（Windows 支持对运行中 PE 改名）
           if (!isDir && /\.exe$/i.test(f)) {
@@ -791,6 +834,14 @@ async function doAuto() {
     }
   }
   try {
+    // 提权后二次校验真实管理员权限：防止 UAC 受限/策略拦截导致非管理员直接进入安装引发 EPERM
+    if (!SANDBOX && !isAdmin()) {
+      throw makeInstallErr(
+        '未获得管理员权限，无法写入安装目录 ' + INSTALL_DIR + '。请右键安装包，选择“以管理员身份运行”。',
+        'Administrator privileges are required to install into ' + INSTALL_DIR + '. Please right-click the installer and select "Run as administrator".',
+        null
+      );
+    }
     // 只卸载 html-FileNest 程序文件，用户配置/证书/索引库一律保留（见 uninstallProduct 的 keep 白名单）
     const cleanedOld = await uninstallProduct('html-FileNest', INSTALL_DIR);
     await install({ cleanedOld });
@@ -798,7 +849,8 @@ async function doAuto() {
       if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch {} }
     }
   } catch (e) {
-    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: ' + (e && e.message || e) + '\n'); } catch (e2) {} }
+    const msgText = (UI_LANG === 1 ? (e && e.enMsg) : (e && e.zhMsg)) || String((e && e.message) || e);
+    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: ' + msgText + '\n'); } catch (e2) {} }
     throw e;
   }
   // FIN_SILENT=1（自动更新换手续传入）：跳过"部署成功"弹框，零手动
@@ -873,11 +925,16 @@ async function install(opts) {
       const uiNew = uiSrc ? fs.readFileSync(uiSrc, 'utf8') : UI_HTML_DEPLOY;
       const uiOld = fs.existsSync(uiDst) ? fs.readFileSync(uiDst, 'utf8') : null;
       if (uiOld !== uiNew) {
-        if (uiSrc) {
-          await deployFileRobust(uiSrc, uiDst);
-        } else {
-          clearFileAttrsAndAcl(uiDst, false);
-          fs.writeFileSync(uiDst, uiNew, 'utf8');
+        try {
+          if (uiSrc) {
+            await deployFileRobust(uiSrc, uiDst);
+          } else {
+            clearFileAttrsAndAcl(uiDst, false);
+            fs.writeFileSync(uiDst, uiNew, 'utf8');
+          }
+        } catch (e) {
+          throw makeInstallErr('无法写入界面文件（' + uiDst + '）：' + ((e && e.rawCode) || (e && e.message) || ''),
+            'Unable to write UI file (' + uiDst + '): ' + ((e && e.rawCode) || (e && e.message) || ''), e);
         }
       }
       try { if (fs.existsSync(uiDst + '.bak')) await removeWithRetry(uiDst + '.bak', false); } catch {}
@@ -895,7 +952,12 @@ async function install(opts) {
   // config.json：缺失→写最新默认；已存在→先备份 config.json.bak，再以最新模板为底合并升级
   let cfgUpgraded = false;
   if (!fs.existsSync(CONFIG_PATH)) {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
+    try {
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
+    } catch (e) {
+      throw makeInstallErr('无法写入配置文件（' + CONFIG_PATH + '）：' + ((e && e.code) || (e && e.message) || ''),
+        'Unable to write config file (' + CONFIG_PATH + '): ' + ((e && e.code) || (e && e.message) || ''), e);
+    }
   } else {
     let oldRaw = null;
     try { oldRaw = fs.readFileSync(CONFIG_PATH, 'utf8'); } catch {}
@@ -1324,11 +1386,13 @@ function doUninstall() {
         "Remove-Item -Force -ErrorAction SilentlyContinue");
     } catch {}
   }
-  [VBS_PATH, PFX_PATH, CER_PATH].forEach(f => {
-    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
-  });
-  [path.join(INSTALL_DIR, 'index.html'), path.join(INSTALL_DIR, 'index.html.bak')].forEach(f => {
-    try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
+  [VBS_PATH, PFX_PATH, CER_PATH, path.join(INSTALL_DIR, 'index.html'), path.join(INSTALL_DIR, 'index.html.bak')].forEach(f => {
+    try {
+      if (fs.existsSync(f)) {
+        clearFileAttrsAndAcl(f, false);
+        fs.unlinkSync(f);
+      }
+    } catch {}
   });
   log('4. 卸载完成', '4. Uninstall completed');
   if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'DONE\n'); } catch {} }
@@ -8043,17 +8107,32 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 function isAdmin() {
+  // 100% 真实检查当前进程令牌是否处于已启用（非 UAC deny-only）的 BUILTIN\Administrators 组：
+  // 严禁用 `net localgroup Administrators`（Windows 10/11 下普通/未提权账户可能误返回 0 导致跳过 UAC 引发 EPERM）
   try {
-    const r = spawnSync('net', ['session'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, timeout: 5000 });
-    if (r && r.status === 0) return true;
+    const r = spawnSync('whoami', ['/groups'], { encoding: 'utf8', windowsHide: true, creationFlags: PS_CREATION_FLAGS, timeout: 5000 });
+    if (r && r.status === 0 && r.stdout) {
+      const lines = String(r.stdout).split(/\r?\n/);
+      for (const ln of lines) {
+        if (ln.indexOf('S-1-5-32-544') >= 0) {
+          const low = ln.toLowerCase();
+          if (low.indexOf('deny') < 0 && low.indexOf('拒绝') < 0) return true;
+          return false;
+        }
+      }
+      return false;
+    }
   } catch {}
+  // 兜底：实测写入受保护系统临时目录（普通用户无权写入）
   try {
-    const r = spawnSync('net', ['localgroup', 'Administrators'], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, timeout: 5000 });
-    if (r && r.status === 0) return true;
-  } catch {}
-  return false;
+    const probe = path.join(process.env.SystemRoot || 'C:\\Windows', 'Temp', '.fn_adm_' + process.pid + '.tmp');
+    fs.writeFileSync(probe, '1');
+    fs.unlinkSync(probe);
+    return true;
+  } catch { return false; }
 }
 function elevateSelf(args) {
+  const isZh = UI_LANG !== 1;
   const exe = process.execPath.replace(/'/g, "''");
   let ps = "Start-Process -FilePath '" + exe + "'";
   if (args && args.length) {
@@ -8069,9 +8148,12 @@ function elevateSelf(args) {
     ok = (r.stdout || '').includes('OK');
   } catch {}
   if (!ok) {
-    // UAC 取消/静默失败：给明确反馈，不再无声退出
-    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: elevation cancelled\n'); } catch {} }
-    try { showMsg(APP_NAME + ' 安装', '需要管理员权限。请右键安装包，选择“以管理员身份运行”。', 'Warning'); } catch (e2) {}
+    // UAC 取消/静默失败：按 UI_LANG 纯单语反馈，不再无声退出、不再中英混杂
+    const failMsg = isZh
+      ? '需要管理员权限。请右键安装包，选择“以管理员身份运行”。'
+      : 'Administrator privileges are required. Please right-click the installer and select "Run as administrator".';
+    if (UI_STEP_FILE) { try { fs.appendFileSync(UI_STEP_FILE, 'FAIL: ' + failMsg + '\n'); } catch {} }
+    try { showMsg(isZh ? (APP_NAME + ' 安装') : (APP_NAME + ' Setup'), failMsg, 'Warning'); } catch (e2) {}
   }
   process.exit(0);
 }
@@ -8674,7 +8756,13 @@ else if (argv.includes('--apply-update')) {
 }
 else                                   doAuto().then(() => process.exit(0)).catch(e => {
   // FIN_SILENT=1（自动更新换手续）时错误框也会卡死静默安装，只记日志
-  if (process.env.FIN_SILENT) sysLog('deploy failed: ' + String((e && e.message) || e));
-  else showMsg(APP_NAME + ' 部署失败', String(e && e.message || e), 'Error');
+  if (process.env.FIN_SILENT) {
+    sysLog('deploy failed: ' + String((e && e.message) || e));
+  } else {
+    const isZh = UI_LANG !== 1;
+    const title = isZh ? (APP_NAME + ' 部署失败') : (APP_NAME + ' Installation Failed');
+    const body = (isZh ? (e && e.zhMsg) : (e && e.enMsg)) || String((e && e.message) || e);
+    showMsg(title, body, 'Error');
+  }
   process.exit(1);
 });

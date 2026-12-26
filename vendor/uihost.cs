@@ -271,7 +271,7 @@ static class UiHost
         catch { return null; }
     }
 
-    // —— 语言窗：与既有 WPF 语言窗 1:1（灰底 + 系统控件 + OK/Cancel）——
+    // —— 语言窗：灰底 + 系统控件 + 按系统 UI 语言默认勾选（中文系统默认简体中文，英文系统默认 English）——
     static string LangDialog()
     {
         Form f = new Form();
@@ -286,6 +286,14 @@ static class UiHost
         Icon ico = LoadIcon();
         if (ico != null) f.Icon = ico;
 
+        bool sysIsZh = false;
+        try
+        {
+            string cul = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
+            sysIsZh = string.Equals(cul, "zh", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { }
+
         Label lbl = new Label();
         lbl.Text = "Please select language / \u8bf7\u9009\u62e9\u8bed\u8a00";
         lbl.Font = new Font("Microsoft YaHei", 18f, FontStyle.Bold);
@@ -299,7 +307,7 @@ static class UiHost
         rEn.Text = "English";
         rEn.Font = new Font("Microsoft YaHei", 14f);
         rEn.AutoSize = true;
-        rEn.Checked = true;
+        rEn.Checked = !sysIsZh;
         f.Controls.Add(rEn);
         rEn.Left = (f.ClientSize.Width - rEn.PreferredSize.Width) / 2;
         rEn.Top = 115;
@@ -308,12 +316,13 @@ static class UiHost
         rZh.Text = "\u7b80\u4f53\u4e2d\u6587";
         rZh.Font = new Font("Microsoft YaHei", 14f);
         rZh.AutoSize = true;
+        rZh.Checked = sysIsZh;
         f.Controls.Add(rZh);
         rZh.Left = (f.ClientSize.Width - rZh.PreferredSize.Width) / 2;
         rZh.Top = 165;
 
         Button ok = new Button();
-        ok.Text = "OK";
+        ok.Text = sysIsZh ? "\u786e\u5b9a" : "OK";
         ok.Size = new Size(125, 38);
         ok.Left = 87;
         ok.Top = 235;
@@ -321,7 +330,7 @@ static class UiHost
         f.Controls.Add(ok);
 
         Button cancel = new Button();
-        cancel.Text = "Cancel";
+        cancel.Text = sysIsZh ? "\u53d6\u6d88" : "Cancel";
         cancel.Size = new Size(125, 38);
         cancel.Left = 237;
         cancel.Top = 235;
