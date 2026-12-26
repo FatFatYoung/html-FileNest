@@ -89,12 +89,22 @@ JS_BUNDLED = JS_BUNDLED.replace(
   JSON.stringify(uhB64)
 );
 
+// 编译产物标记：阻止 Bun 将开发机绝对路径烘焙进 __dirname
+JS_BUNDLED = JS_BUNDLED.replace(
+  '__IS_COMPILED_EXE__',
+  'true'
+);
+
 // 写临时文件编译
 const TMP = './src/_build_tmp.js';
 writeFileSync(TMP, JS_BUNDLED, 'utf8');
 
 await Bun.build({
   entrypoints: [TMP],
+  define: {
+    __dirname: '""',
+    __filename: '""',
+  },
   compile: {
     outfile: "./dist/html-FileNest.exe",
     windows: {
@@ -109,5 +119,16 @@ await Bun.build({
 });
 
 unlinkSync(TMP); // 清理临时文件
+
+// 公开面预检门禁：扫描产物二进制，确保零构建机/本机用户绝对路径残留
+{
+  const exeBuf = readFileSync('./dist/html-FileNest.exe');
+  const badPaths = [process.cwd(), process.env.USERPROFILE || ''].filter(Boolean);
+  for (const bp of badPaths) {
+    if (exeBuf.includes(Buffer.from(bp, 'utf8')) || exeBuf.includes(Buffer.from(bp, 'utf16le'))) {
+      throw new Error('Build aborted: local build path leaked into dist/html-FileNest.exe: ' + bp);
+    }
+  }
+}
 
 console.log("OK -> dist/html-FileNest.exe");
