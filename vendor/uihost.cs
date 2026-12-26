@@ -7,6 +7,7 @@
 //                                              进度窗（逐步播报，DONE/FAIL 后 2s 自关）
 //   uihost --msg <text>                        收尾提示框（caption 固定 html-FileNest）
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -337,23 +338,24 @@ static class UiHost
         return (string)f.Tag ?? "cancel";
     }
 
-    // —— 进度窗：与既有 WPF 进度窗 1:1（蓝头 + 进度条 + 步骤列表），2026-12-17 放大到步骤全可见 ——
+    // —— 进度窗：清晰蓝头 + 平滑进度条 + 槽位原地刷新 + 独立状态文件 + 防截断宽屏布局 ——
     static void ProgressForm(string stepFile, int steps, string title, string subtitle, string doneTxt)
     {
+        int W = 720, H = 520;
         Form f = new Form();
         f.Text = title;
         f.FormBorderStyle = FormBorderStyle.FixedDialog;
         f.MaximizeBox = false;
         f.MinimizeBox = false;
         f.StartPosition = FormStartPosition.CenterScreen;
-        f.ClientSize = new Size(560, 500);
+        f.ClientSize = new Size(W, H);
         f.BackColor = Color.White;
         f.TopMost = true;
         Icon ico = LoadIcon();
         if (ico != null) f.Icon = ico;
 
         Panel header = new Panel();
-        header.Bounds = new Rectangle(0, 0, 560, 58);
+        header.Bounds = new Rectangle(0, 0, W, 58);
         header.BackColor = Color.FromArgb(31, 90, 166);
         f.Controls.Add(header);
 
@@ -381,37 +383,43 @@ static class UiHost
         sub.BackColor = Color.Transparent;
         sub.AutoSize = true;
         header.Controls.Add(sub);
-        sub.Left = 64 + brand.PreferredWidth + 10;
+        sub.Left = 64 + brand.PreferredWidth + 12;
         sub.Top = 19;
 
         BlueBar bar = new BlueBar();
-        bar.Bounds = new Rectangle(24, 80, 512, 22);
-        bar.Maximum = steps > 0 ? steps : 5;
+        bar.Bounds = new Rectangle(24, 78, W - 48, 22);
+        bar.Maximum = steps > 0 ? steps : 8;
         bar.ForeColor = Color.FromArgb(31, 90, 166);
         f.Controls.Add(bar);
 
         Label cur = new Label();
-        cur.Bounds = new Rectangle(24, 112, 512, 20);
-        cur.Font = new Font("Microsoft YaHei", 13f);
+        cur.Bounds = new Rectangle(24, 108, W - 48, 24);
+        cur.Font = new Font("Microsoft YaHei", 11.5f);
+        cur.AutoEllipsis = true;
         cur.Text = "";
         f.Controls.Add(cur);
 
         ListBox lb = new ListBox();
-        lb.Bounds = new Rectangle(24, 140, 512, 340);
-        lb.Font = new Font("Microsoft YaHei", 11f);
+        lb.Bounds = new Rectangle(24, 138, W - 48, H - 154);
+        lb.Font = new Font("Microsoft YaHei", 10.5f);
         lb.BorderStyle = BorderStyle.FixedSingle;
         lb.IntegralHeight = false;
+        lb.HorizontalScrollbar = true;
         f.Controls.Add(lb);
 
+        bool isZh = doneTxt != null && doneTxt.IndexOf("完成", StringComparison.Ordinal) >= 0;
+        string statFile = stepFile + ".stat";
         int shown = 0;
+        int visibleSteps = 0;
         int closeCountdown = -1;
         int ticks = 0;
+        Dictionary<string, int> slotMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         Timer t = new Timer();
-        t.Interval = 700;
+        t.Interval = 200;
         t.Tick += delegate
         {
             ticks++;
-            if (ticks > 1285) { t.Stop(); f.Close(); return; }   // 15min 硬超时兜底
+            if (ticks > 5000) { t.Stop(); f.Close(); return; }   // 约 16min 硬超时兜底
             string[] lines = new string[0];
             try
             {
@@ -422,17 +430,108 @@ static class UiHost
                 }
             }
             catch { }
+            // 若文件被外部清空/截断，自动重置游标重新同步，绝不丢行或错位
+            if (lines.Length < shown)
+            {
+                shown = 0;
+                visibleSteps = 0;
+                slotMap.Clear();
+                lb.Items.Clear();
+                bar.Value = 0;
+            }
             if (lines.Length > 0)
             {
-                bar.Value = Math.Min(lines.Length, bar.Maximum);
-                string last = lines[lines.Length - 1].TrimEnd('\r');
-                cur.Text = last.StartsWith("DONE") ? doneTxt : last;
-                while (shown < lines.Length) { lb.Items.Add(lines[shown].TrimEnd('\r')); shown++; }
-                if (lb.Items.Count > 0) lb.TopIndex = lb.Items.Count - 1;
-                if (last.StartsWith("DONE") || last.StartsWith("FAIL"))
+                string lastRaw = lines[lines.Length - 1].TrimEnd('\r');
+                while (shown < lines.Length)
                 {
-                    if (last.StartsWith("DONE")) bar.Value = bar.Maximum;
-                    if (closeCountdown < 0) closeCountdown = 3;
+                    string ln = lines[shown].TrimEnd('\r');
+                    shown++;
+                    if (ln == "DONE")
+                    {
+                        cur.Text = doneTxt;
+                        continue;
+                    }
+                    if (ln.StartsWith("FAIL:"))
+                    {
+                        string reason = ln.Substring(5).Trim();
+                        string failMsg = isZh ? ("操作失败：" + reason) : ("Failed: " + reason);
+                        lb.Items.Add(failMsg);
+                        visibleSteps++;
+                        cur.Text = failMsg;
+                        continue;
+                    }
+                    if (ln.StartsWith("MAX:"))
+                    {
+                        int mVal = 0;
+                        if (int.TryParse(ln.Substring(4).Trim(), out mVal) && mVal > 0)
+                        {
+                            bar.Maximum = Math.Max(mVal, visibleSteps + 1);
+                        }
+                        continue;
+                    }
+                    if (ln.StartsWith("STAT:"))
+                    {
+                        cur.Text = ln.Substring(5);
+                        continue;
+                    }
+                    if (ln.StartsWith("SLOT:"))
+                    {
+                        int sep = ln.IndexOf('|');
+                        if (sep > 5)
+                        {
+                            string key = ln.Substring(5, sep - 5).Trim();
+                            string txt = ln.Substring(sep + 1);
+                            int idx;
+                            if (slotMap.TryGetValue(key, out idx) && idx >= 0 && idx < lb.Items.Count)
+                            {
+                                lb.Items[idx] = txt;
+                            }
+                            else
+                            {
+                                idx = lb.Items.Add(txt);
+                                slotMap[key] = idx;
+                                visibleSteps++;
+                            }
+                            cur.Text = txt;
+                            continue;
+                        }
+                    }
+                    if (ln.StartsWith("UPD:"))
+                    {
+                        string upd = ln.Substring(4);
+                        if (lb.Items.Count > 0) lb.Items[lb.Items.Count - 1] = upd;
+                        else { lb.Items.Add(upd); visibleSteps++; }
+                        cur.Text = upd;
+                        continue;
+                    }
+                    lb.Items.Add(ln);
+                    visibleSteps++;
+                    cur.Text = ln;
+                }
+                if (lb.Items.Count > 0) lb.TopIndex = lb.Items.Count - 1;
+                if (lastRaw == "DONE")
+                {
+                    cur.Text = doneTxt;
+                    bar.Value = bar.Maximum;
+                    if (closeCountdown < 0) closeCountdown = 15; // 200ms * 15 = 3 秒
+                }
+                else if (lastRaw.StartsWith("FAIL:"))
+                {
+                    if (closeCountdown < 0) closeCountdown = 35; // 7 秒
+                }
+                else
+                {
+                    bar.Value = Math.Min(visibleSteps, bar.Maximum);
+                    // 读取独立旁路状态文件 .stat 更新顶部提示（不污染列表）
+                    try
+                    {
+                        if (File.Exists(statFile))
+                        {
+                            string stTxt = File.ReadAllText(statFile, Encoding.UTF8).Trim();
+                            if (stTxt.Length > 0) cur.Text = stTxt;
+                        }
+                    }
+                    catch { }
                 }
             }
             if (closeCountdown > 0)

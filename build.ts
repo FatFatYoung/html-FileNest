@@ -101,7 +101,7 @@ await Bun.build({
       title: "html-FileNest",
       description: "html-FileNest - Local File Manager",
       publisher: "https://github.com/FatFatYoung",
-      version: "2.7.3.0",
+      version: "2.8.0.0",
       copyright: "© 2026 FatFatYoung. All rights reserved.",
       hideConsole: true,
     },

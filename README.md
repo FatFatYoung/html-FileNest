@@ -319,7 +319,24 @@ html-FileNest/
 
 ## Changelog
 
-**v2.7.3.0 (Latest)**
+**v2.8.0.0 (Latest)**
+
+  **New features**
+  - **Created time column, sorting, and SMB-safe indexing**: SQLite `files` index now stores each file's creation time (`ctime`, with automatic migration for existing databases), guards against SMB/sync-root timestamps that report scan-time as creation time, supports sorting by created time in both backend and UI, and exposes consistent creation times in file properties.
+  - **Configurable update check**: added `updateCheck` (default `true`) in `config.json` so air-gapped or LAN-only deployments can disable automatic update checks cleanly without affecting default behavior.
+  - **High-resolution thumbnail option & read-only index API**: `/api/thumb` now accepts an optional `edge` parameter (64–512, defaulting to 64px with unchanged cache keys), preserves custom-edge thumbnails while source files remain unchanged, and adds `Access-Control-Max-Age: 600` for preflight caching. Added a generic read-only `GET /api/file-index` endpoint guarded by existing origin, token, root, denied-path, and extension policies.
+
+  **Improvements**
+  - **Shared-folder install & SMB credential compatibility**: launching the installer directly from a UNC path or mapped network drive first stages the executable locally; non-elevated setup context pre-scans configured UNC roots before UAC elevation, supports de-elevated user-context fallback scanning and service launch via desktop shell, registers the autostart task as `/rl limited` with least-privilege data ACLs, falls back to `%LOCALAPPDATA%\html-FileNest\file-index.db` on permission errors, and never adds network `SELF_DIR` to `deniedPaths`.
+  - **Network share discovery**: network share listing no longer caches empty results for 10 minutes, merges known shares when opening a `\\host` root, displays host roots cleanly in All Locations and the sidebar tree without flattening individual shares, and supports explicit drive refresh (`/api/drives?refresh=1`).
+  - **Faster and more reliable PSD/PSB thumbnails**: reads only the PSD `Image Resources` section instead of pre-reading 64 MB over SMB, broadens embedded JPEG resource parsing (`8BIM`/`MeSa`/`PHUT`/`AgHg`/`DCSR`, format 0/1), and deduplicates concurrent thumbnail requests for the same file.
+  - **Hardened installer/uninstaller progress UI & indexing**: `uihost.exe` now stages by content hash (`SHA-256` prefix) to avoid stale binary reuse or file locks, uses independent per-run step files with truncation recovery and slot-based in-place progress updates, separates temporary status updates into a `.stat` side-file, keeps internal diagnostics out of the user wizard, widens the window (`720x520`) to prevent clipping, increments steps cleanly, and preserves `ctime` while protecting failed-stat entries during incremental directory index writes.
+
+  **Fixes**
+  - **HTTPS disabled (`ports.https: 0`)**: `isSelfOrigin()`, certificate generation, completion dialog display, uninstall port cleanup, and server HTTPS listen gate now consistently respect `ports.https: 0`.
+  - **Config tolerance & UAC desktop path**: manually edited `config.json` entries omitting `"type"` default to `"local"` instead of silently dropping `roots`; UAC elevation forwards `--fin-desktop` and `--fin-userprofile` so Desktop does not fall back to an administrator profile; `isAdmin()` falls back when `net session` is unavailable.
+
+**v2.7.3.0**
 
   **Fixes**
   - **Download button hidden for non-local clients in LAN mode**: `isLocalRequest()` now resolves the real client IP from reverse-proxy headers (`X-Real-Ip`, `CF-Connecting-IP`, `True-Client-IP`, `X-Forwarded-For`, `Forwarded`) on both loopback and own-interface connections, detects locally proxied/taken-over requests (gateway/proxy headers or non-listen-port `Host`) so LAN clients always receive `isLocal: false` and see the preview-pane download button (now rendered as a crisp inline SVG icon) and context-menu download actions, and re-syncs preview/list visibility immediately when `/ping` resolves.

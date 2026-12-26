@@ -377,6 +377,7 @@ body {
         <option value="name" data-i18n="按名称">按名称</option>
         <option value="size" data-i18n="按大小">按大小</option>
         <option value="mtime" data-i18n="按修改时间">按修改时间</option>
+        <option value="ctime" data-i18n="按创建时间">按创建时间</option>
         <option value="type" data-i18n="按类型">按类型</option>
       </select>
       <button class="btn" id="btn-sort-dir" title="升序 / 降序切换" data-i18n-title="升序 / 降序切换">↑ 升序</button>
@@ -460,7 +461,10 @@ body {
     "按名称": "Name",
     "按大小": "Size",
     "按修改时间": "Modified time",
+    "按创建时间": "Created time",
     "按类型": "Type",
+    "已关闭更新检查": "Update check is disabled",
+    "网络共享": "Network shares",
     "升序 / 降序切换": "Toggle ascending / descending",
     "↑ 升序": "↑ Ascending",
     "↓ 降序": "↓ Descending",
@@ -683,6 +687,7 @@ body {
 
   var state = {
     roots: [],
+    netRoots: [],
     current: null,
     items: [],
     selected: null,
@@ -697,9 +702,10 @@ body {
     viewMode: 'grid',
     filter: '',
     loading: false,    // 目录读取中：先进目录显示"加载中"（2026-11-16 流程改造）
-    sortKey: 'mtime',  // 排序字段：name / size / mtime / type（默认按修改时间）
+    sortKey: 'mtime',  // 排序字段：name / size / mtime / ctime / type（默认按修改时间）
     sortAsc: false,    // 升序 / 降序（默认降序）
     group: false,      // 按类型分组显示
+    updateDisabled: false,
     desktop: { loading: false, ready: false, path: '', items: [] }  // 桌面模块缓存
   };
   var $ = function (id) { return document.getElementById(id); };
@@ -1030,7 +1036,7 @@ body {
 
     // 1) 当前路径链（祖先 → 当前）
     if (p === '*') {
-      // "所有位置"模式：显示磁盘/根（跳过 '*' 通配根本身——它已是 level-0 的"所有位置"节点）
+      // "所有位置"模式：显示磁盘/根（跳过 '*' 通配根本身——它已是 level-0 的"所有位置"节点）；网络共享不在目录树平铺
       state.roots.forEach(function (root) {
         if (root.path === '*') return;
         nodes.push({ name: root.display || root.path, path: root.path, source: root.source, level: 1, isCurrent: false });
@@ -1228,6 +1234,8 @@ body {
         r = (a.size || 0) - (b.size || 0);
       } else if (k === 'mtime') {
         r = (a.mtime || 0) - (b.mtime || 0);
+      } else if (k === 'ctime') {
+        r = (a.ctime || 0) - (b.ctime || 0);
       } else if (k === 'type') {
         r = (a.ext || '').localeCompare(b.ext || '');
       }
@@ -2096,17 +2104,23 @@ body {
   }
   function reload() {
     if (!state.current) return;
+    if (state.current.path === '*') return showDrives(undefined, true);
+    apiGet('/api/drives?refresh=1').then(function (r) {
+      if (r && r.net) { state.netRoots = r.net; renderRoots(); }
+    })['catch'](function () {});
     return navTo({ path: state.current.path, source: state.current.source }, false);
   }
-  function showDrives(gen) {
+  function showDrives(gen, forceRefresh) {
     if (gen === undefined) gen = beginNav();
-    return apiGet('/api/drives', navAbort ? navAbort.signal : undefined).then(function (r) {
+    var url = forceRefresh ? '/api/drives?refresh=1' : '/api/drives';
+    return apiGet(url, navAbort ? navAbort.signal : undefined).then(function (r) {
       if (gen !== navGen) return;
       state.current = { path: '*', source: 'default' };
+      state.netRoots = Array.isArray(r.net) ? r.net : [];
       state.items = r.drives.map(function (d) {
         return { name: d, path: d, type: 'dir', size: 0, mtime: 0, ext: '', _entry: true };
       });
-      // 网络共享盘：映射盘/UNC 共享，与本地盘并列显示（映射盘已有盘符时不重复）
+      // 网络共享盘：映射盘/UNC 主机根，与本地盘并列显示（映射盘已有盘符时不重复，不在首页平铺具体共享子目录）
       (r.net || []).forEach(function (n) {
         if (n.letter && r.drives.indexOf(n.letter + '\\') >= 0) return;
         state.items.push({ name: '🌐 ' + (n.letter ? (n.letter + ' → ' + n.path) : n.path), path: n.path, type: 'dir', size: 0, mtime: 0, ext: '', _net: true, _entry: true });
@@ -2917,14 +2931,14 @@ body {
   (function () {
     try {
       var s = JSON.parse(localStorage.getItem('fn-sort') || 'null');
-      if (s && ['name', 'size', 'mtime', 'type'].indexOf(s.key) >= 0 && typeof s.asc === 'boolean') {
+      if (s && ['name', 'size', 'mtime', 'ctime', 'type'].indexOf(s.key) >= 0 && typeof s.asc === 'boolean') {
         state.sortKey = s.key; state.sortAsc = s.asc;
       }
     } catch (e) {}
     $('sort-select').value = state.sortKey;
     $('btn-sort-dir').textContent = state.sortAsc ? tr('↑ 升序') : tr('↓ 降序');
   })();
-  // —— 排序下拉框：按名称 / 大小 / 修改时间 / 类型 ——
+  // —— 排序下拉框：按名称 / 大小 / 修改时间 / 创建时间 / 类型 ——
   $('sort-select').onchange = function (e) {
     state.sortKey = e.target.value;
     saveSortPref();
@@ -3209,9 +3223,12 @@ body {
       var pd = document.getElementById('preview-download');
       if (po) po.style.display = IS_LOCAL ? '' : 'none';
       if (pd) pd.style.display = IS_LOCAL ? 'none' : '';
-      if (!IS_LOCAL) {
+      var updDisabled = !!(d && d.updateCheck === false);
+      state.updateDisabled = updDisabled;
+      if (typeof UPD !== 'undefined' && UPD && updDisabled) UPD.disabled = true;
+      if (!IS_LOCAL || updDisabled) {
         var lv0 = document.getElementById('logo-ver');
-        if (lv0) lv0.classList.remove('can-check');   // 非本机客户端隐藏更新入口
+        if (lv0) lv0.classList.remove('can-check');   // 非本机客户端或已关闭更新检查时隐藏更新入口
       }
       var lvt = document.getElementById('logo-ver-text');
       if (lvt && d && d.version) lvt.textContent = 'v' + d.version;
@@ -3250,7 +3267,7 @@ body {
   applyI18n();
   init();
   /* ===== 自更新（2.4.2.0）：横幅 + 更新对话框 + 进度；非本机客户端隐藏，绝不自动安装 ===== */
-  var UPD = { snap: null, banner: null, dlg: null, timer: 0, installing: false, preVer: '' };
+  var UPD = { snap: null, banner: null, dlg: null, timer: 0, installing: false, preVer: '', disabled: false };
   function updEls() {
     if (UPD.banner) return;
     var b = document.createElement('div');
@@ -3381,9 +3398,11 @@ body {
   /* —— 版本号小字点击 = 手动检查更新入口：有新版/更新进行中→更新模块；已最新→提示 —— */
   function updVerClick() {
     if (IS_LOCAL === false) return;
+    if (UPD.disabled || state.updateDisabled) { showToast(tr('已关闭更新检查')); return; }
     if (UPD.snap && UPD.snap.state && UPD.snap.state !== 'idle') { updOpenDlg(); return; }
     updGet().then(function (r) {
       if (r === 'err' || r === null) { showToast(tr('检查更新失败，请稍后重试'), 'error'); return; }
+      if (r.disabled) { UPD.disabled = true; state.updateDisabled = true; showToast(tr('已关闭更新检查')); return; }
       UPD.snap = r;
       updRender();
       if (r.state && r.state !== 'idle') { updOpenDlg(); return; }
@@ -3392,6 +3411,7 @@ body {
   }
   function updPoll() {
     if (typeof IS_LOCAL !== 'undefined' && IS_LOCAL === false) return;
+    if (UPD.disabled || state.updateDisabled) return;
     updGet().then(function (r) {
       if (r === 'err') return;
       if (r === null) {
@@ -3399,6 +3419,7 @@ body {
         if (UPD.installing || localStorage.getItem('fn_upd_state') === 'installing') updUpgraded();
         return;
       }
+      if (r.disabled) { UPD.disabled = true; state.updateDisabled = true; if (UPD.banner) UPD.banner.style.display = 'none'; return; }
       UPD.snap = r;
       if (UPD.installing) {
         if (r.current && UPD.preVer && r.current !== UPD.preVer) { updUpgraded(); return; }
