@@ -153,7 +153,13 @@ body {
   user-select: none;
 }
 .file-item:hover { background: var(--bg-2); }
-.file-item.selected { background: rgba(31,111,235,0.2); outline: 1px solid var(--accent); }
+.file-item.selected { background: rgba(31,111,235,0.24); outline: 2px solid var(--accent); outline-offset: -2px; }
+@keyframes fn-focus-pulse {
+  0%   { box-shadow: 0 0 0 2px var(--accent), 0 0 0 8px rgba(88,166,255,0.55); }
+  50%  { box-shadow: 0 0 0 2px var(--accent), 0 0 0 13px rgba(88,166,255,0.22); }
+  100% { box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px rgba(88,166,255,0); }
+}
+.file-item.selected.focus-flash { animation: fn-focus-pulse 1.4s ease-out; }
 .file-item .icon { font-size: 64px; margin-bottom: 6px; line-height: 1; }
 .file-item .icon .thumb-ico { width: 64px; height: 64px; object-fit: contain; border-radius: 4px; }
 .file-item .name {
@@ -1357,6 +1363,7 @@ body {
 
   function renderList() {
     var keepTop = listEl.scrollTop;
+    listEl._vstate = null;
     listEl.onscroll = null;
     listEl.innerHTML = '';
     listEl.className = 'file-list ' + (state.viewMode === 'grid' ? 'grid-view' : 'list-view');
@@ -1512,6 +1519,7 @@ body {
         win.appendChild(rowEl);
       }
     };
+    listEl._vstate = { rows: rows, phys: phys, pitch: pitch, cols: cols, draw: draw };
     draw();
     listEl.onscroll = function () {
       if (raf) return;
@@ -1519,11 +1527,105 @@ body {
     };
   }
 
-  // —— 窗口尺寸变化：网格列数改变，重渲染列表（虚拟窗口列数同步） ——
+  // —— 选中/预览文件精准对焦（2026-12-26）：右侧预览窗格展开/收起/拖宽、侧栏折叠、视图切换、
+  //    窗口缩放等引起文件列表重排时，自动将当前选中/预览文件保持在可视区并辅以聚焦脉冲提示 ——
+  function findItemDomByPath(p) {
+    if (!p) return null;
+    var els = listEl.querySelectorAll('.file-item');
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].getAttribute('data-path') === p) return els[i];
+    }
+    return null;
+  }
+  function triggerFocusFlash(el) {
+    if (!el) return;
+    var prev = listEl.querySelectorAll('.file-item.focus-flash');
+    for (var i = 0; i < prev.length; i++) prev[i].classList.remove('focus-flash');
+    void el.offsetWidth;   // 强制重排以重启动画
+    el.classList.add('focus-flash');
+  }
+  function focusSelectedItem(opts) {
+    opts = opts || {};
+    var targetPath = (opts.item && opts.item.path)
+      || ((state.previewItem && previewEl.classList.contains('open') && state.previewItem.path) || null)
+      || (state.selected && state.selected.path);
+    if (!targetPath || !listEl) return;
+    var wantPulse = opts.pulse !== false;
+    var wantCenter = !!opts.center;
+
+    // 计算顶部 sticky 分组头占用的高度，避免被分组头遮挡
+    var stickyH = 0;
+    var gh = listEl.querySelector('.group-title');
+    if (gh && window.getComputedStyle(gh).position === 'sticky') stickyH = gh.offsetHeight + 4;
+    var padTop = stickyH + 8;
+    var padBottom = 12;
+
+    // 1) 虚拟滚动模式（>400 项）：按物理行号精确定位滚动并重绘窗口
+    var vs = listEl._vstate;
+    if (vs && vs.phys) {
+      var physIdx = -1;
+      for (var k = 0; k < vs.phys.length; k++) {
+        var line = vs.phys[k];
+        for (var j = 0; j < line.length; j++) {
+          if (line[j].kind === 'file' && line[j].item && line[j].item.path === targetPath) {
+            physIdx = k; break;
+          }
+        }
+        if (physIdx >= 0) break;
+      }
+      if (physIdx < 0) return;
+      var vh = listEl.clientHeight;
+      var itemTop = physIdx * vs.pitch;
+      var itemBot = itemTop + vs.pitch;
+      var curTop = listEl.scrollTop;
+      if (wantCenter || itemTop < curTop + padTop || itemBot > curTop + vh - padBottom) {
+        var targetTop = Math.max(0, Math.round(itemTop - Math.max(padTop, (vh - vs.pitch) / 2)));
+        listEl.scrollTop = targetTop;
+        vs.draw();
+      }
+      if (wantPulse) triggerFocusFlash(findItemDomByPath(targetPath));
+      return;
+    }
+
+    // 2) 普通全量模式（≤400 项）：按 DOM 实际几何位置保持可视与水平完整
+    var el = findItemDomByPath(targetPath);
+    if (!el) return;
+    var lr = listEl.getBoundingClientRect();
+    var rc = el.getBoundingClientRect();
+    var needScrollY = wantCenter || rc.top < lr.top + padTop || rc.bottom > lr.bottom - padBottom;
+    if (needScrollY && listEl.clientHeight > 0) {
+      var desiredTop = listEl.scrollTop + (rc.top - lr.top) - Math.max(padTop, Math.round((listEl.clientHeight - rc.height) / 2));
+      listEl.scrollTop = Math.max(0, desiredTop);
+      rc = el.getBoundingClientRect();
+    }
+    if (listEl.scrollWidth > listEl.clientWidth + 2 && (rc.left < lr.left + 4 || rc.right > lr.right - 4)) {
+      var desiredLeft = listEl.scrollLeft + (rc.left - lr.left) - Math.max(4, Math.round((listEl.clientWidth - rc.width) / 2));
+      listEl.scrollLeft = Math.max(0, desiredLeft);
+    }
+    if (wantPulse) triggerFocusFlash(el);
+  }
+  var _focusTransTimer = 0;
+  function relayoutAndKeepFocus(opts) {
+    opts = opts || {};
+    renderList();
+    focusSelectedItem(opts);
+    if (opts.waitTransition) {
+      if (_focusTransTimer) clearTimeout(_focusTransTimer);
+      _focusTransTimer = setTimeout(function () {
+        _focusTransTimer = 0;
+        focusSelectedItem({ item: opts.item, pulse: false, center: false });
+      }, 230);
+    }
+  }
+
+  // —— 窗口尺寸变化：网格列数改变，重渲染列表并保持选中文件对焦 ——
   var resizeRaf = 0;
   window.addEventListener('resize', function () {
     if (resizeRaf) return;
-    resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; renderList(); });
+    resizeRaf = requestAnimationFrame(function () {
+      resizeRaf = 0;
+      relayoutAndKeepFocus({ pulse: false });
+    });
   });
   // —— 多选模型（Ctrl 点选 / Shift 区间 / 鼠标框选） ——
   function isSel(it) {
@@ -1877,15 +1979,25 @@ body {
         selectItem(item);
         return;
       }
+      var isArchiveNav = item.type === 'file' && !item._zip && ['zip','jar','rar','7z','tar','gz','tgz','bz2','xz'].indexOf(normExt(item.ext)) >= 0;
+      var willPreview = !isArchiveNav && item.type !== 'dir';
+      if (willPreview) {
+        // 单击文件触发预览：先更新选中态，由 previewFile 一次性重排并对焦，避免连续两次 renderList 闪烁
+        selectOnly(item);
+        if (state.selected !== item) state.selected = item;
+        renderStatus();
+        previewFile(item);
+        return;
+      }
       selectOnly(item);
       renderList(); renderStatus();
       // 压缩包文件单击进入（像文件夹一样）
-      if (item.type === 'file' && !item._zip && ['zip','jar','rar','7z','tar','gz','tgz','bz2','xz'].indexOf(normExt(item.ext)) >= 0) {
+      if (isArchiveNav) {
         navTo({ path: item.path + '::', source: state.current.source });
         return;
       }
-      // 单击文件触发预览（预览不再占用双击，双击留给系统程序打开）
-      if (item.type !== 'dir') previewFile(item);
+      // 单击文件夹：保持焦点
+      focusSelectedItem({ item: item, pulse: false });
     };
     div.ondblclick = function () {
       if (item._recycle) return;
@@ -2436,12 +2548,13 @@ body {
   }
   function previewFile(item) {
     revokeObjectUrls();   // 审查 #13：切换预览先回收上次创建的 Blob URL
+    var wasOpen = previewEl.classList.contains('open');
     state.previewItem = item;
     updatePreviewFavBtn();
     previewTitleEl.textContent = item.name;
     previewBodyEl.innerHTML = '';
     previewEl.classList.add('open');
-    renderList();   // 开合改变列表可用宽度：立即按目标宽度重排，列数不滞后于宽度过渡
+    relayoutAndKeepFocus({ item: item, pulse: true, waitTransition: !wasOpen });   // 开合改变列表宽度：立即重排并把选中文件稳稳对焦在视野内，过渡结束后二次校准
     // 防御：如果 _zip 标记丢失但 path 含 ::，自动提取
     if (!item._zip && item.path && item.path.indexOf('::') > 0) {
       var _sep = item.path.indexOf('::');
@@ -2922,7 +3035,7 @@ body {
   $('btn-toggle-view').onclick = function () {
     state.viewMode = state.viewMode === 'grid' ? 'list' : 'grid';
     $('btn-toggle-view').textContent = state.viewMode === 'grid' ? '▦' : '☰';
-    renderList();
+    relayoutAndKeepFocus({ pulse: true });
   };
   // —— 排序偏好：默认按修改时间降序；用户改过则记住习惯（localStorage 持久化） ——
   function saveSortPref() {
@@ -2966,8 +3079,13 @@ body {
   $('preview-close').onclick = function () {
     previewEl.classList.remove('open');
     revokeObjectUrls();   // 审查 #13：关闭预览回收 Blob URL
-    renderList();         // 收起改变列表可用宽度：立即按目标宽度重排
+    relayoutAndKeepFocus({ pulse: true, waitTransition: true });  // 收起改变列表宽度：重排并保持原选中文件在视野内
   };
+  previewEl.addEventListener('transitionend', function (e) {
+    if (e.target === previewEl && e.propertyName === 'width') {
+      focusSelectedItem({ pulse: false, center: false });
+    }
+  });
 
   // —— 侧栏收起/展开（工具栏按钮 / Ctrl+B，偏好持久化）——
   function applySidebar(collapsed) {
@@ -2977,6 +3095,9 @@ body {
     if (b) {
       b.textContent = collapsed ? '◨' : '◧';
       b.title = collapsed ? tr('展开侧栏 (Ctrl+B)') : tr('收起侧栏 (Ctrl+B)');
+    }
+    if (listEl && listEl.childNodes.length) {
+      relayoutAndKeepFocus({ pulse: false, waitTransition: true });
     }
   }
   $('btn-sidebar').onclick = function () {
@@ -3008,7 +3129,7 @@ body {
       function onUp() {
         resizer.classList.remove('dragging');
         previewEl.classList.remove('no-transition');
-        renderList();   // 拖宽改变了列表可用宽度：按最终宽度重排列数
+        relayoutAndKeepFocus({ pulse: true });   // 拖宽改变了列表可用宽度：按最终宽度重排并保持选中文件对焦
         document.removeEventListener('mousemove', onMove);
         document.removeEventListener('mouseup', onUp);
       }
