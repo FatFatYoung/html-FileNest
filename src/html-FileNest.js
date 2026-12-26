@@ -3961,6 +3961,7 @@ function extractPsdComposite(buf) {
   const bytesPerSample = depth / 8;
   if (width === 0 || height === 0 || width > 30000 || height > 30000) return null;
   const pxCount = width * height;
+  if (pxCount > 36000000) return null; // 3600 万像素上限：防超大 PSD 解码/渲染 OOM
   const planeSize = pxCount * bytesPerSample;
 
   // 解码为 RGBA
@@ -4715,27 +4716,30 @@ function rawThumbToBmp(raw) {
   return rgbaToBmp(r.rgba, r.w, r.h);
 }
 
-// JPEG 缩略图/预览转码（q75、不放大；edge 默认 THUMB_EDGE 64px，预览窗格传大 edge）。
-// 四级链：worker 池并行 GDI+ 解码（2026-11-19
-// 提速二，16 图冷墙钟 7.2s→亚秒级）→ 内联 GDI+ FFI（池不可用时）→ jimp 纯 JS →
-// PowerShell GDI+ 兜底。成功写 outFile 返回 true。
-async function gdiThumb(srcFile, outFile, edge) {
-  const pool = thumbPool();
-  if (pool && await pool.decode(srcFile, outFile, edge)) return true;
-  if (gdiFfiThumb(srcFile, outFile, edge)) return true;
+// JPEG 缩略图/预览转码（默认 q75、不放大；edge 默认 THUMB_EDGE 64px，预览窗格传大 edge 与高 q92）。
+// 四级链：worker 池并行 GDI+ 解码（默认 q75）→ 内联 GDI+ FFI（默认 q75）→ jimp 纯 JS（支持自定义 quality）→
+// PowerShell GDI+ 兜底（支持自定义 quality）。成功写 outFile 返回 true。
+async function gdiThumb(srcFile, outFile, edge, quality) {
+  const q = (quality && quality >= 10 && quality <= 100) ? Math.round(quality) : 75;
+  if (q === 75) {
+    const pool = thumbPool();
+    if (pool && await pool.decode(srcFile, outFile, edge)) return true;
+    if (gdiFfiThumb(srcFile, outFile, edge)) return true;
+  }
   try {
     const im = await Jimp.fromBuffer(fs.readFileSync(srcFile), JIMP_DECODE_OPTS);
-    await writeThumbJpeg(im, outFile, edge);
+    await writeThumbJpeg(im, outFile, edge, q);
     return true;
   } catch (e) {
-    return gdiFallback(srcFile, outFile, edge);
+    return gdiFallback(srcFile, outFile, edge, q);
   }
 }
 
 // raw 像素直喂（PSD raw RGB / 合成图桥接 / EPSI 位图，免 BMP 转码）；RGBA 顶行在前
-async function gdiThumbRgba(rgba, w, h, outFile, edge) {
+async function gdiThumbRgba(rgba, w, h, outFile, edge, quality) {
+  const q = (quality && quality >= 10 && quality <= 100) ? Math.round(quality) : 75;
   try {
-    await writeThumbJpeg(new Jimp({ data: Buffer.from(rgba), width: w, height: h }), outFile, edge);
+    await writeThumbJpeg(new Jimp({ data: Buffer.from(rgba), width: w, height: h }), outFile, edge, q);
     return true;
   } catch (e) { return false; }
 }
@@ -4743,24 +4747,26 @@ async function gdiThumbRgba(rgba, w, h, outFile, edge) {
 // 解码选项：jpeg-js 有 decompression-bomb 内存/分辨率上限，按本机服务端放开
 const JIMP_DECODE_OPTS = { 'image/jpeg': { maxMemoryUsageInMB: 1024, maxResolutionInMP: 100 } };
 
-// 等比缩放到 edge（默认 THUMB_EDGE）内（不放大）→ JPEG q75 写盘
-async function writeThumbJpeg(im, outFile, edge) {
+// 等比缩放到 edge（默认 THUMB_EDGE）内（不放大）→ JPEG 写盘（默认 q75）
+async function writeThumbJpeg(im, outFile, edge, quality) {
   const EDGE = edge || THUMB_EDGE;
+  const q = (quality && quality >= 10 && quality <= 100) ? Math.round(quality) : 75;
   const w = im.width, h = im.height;
   if (w > EDGE || h > EDGE) {
     const nw = w >= h ? EDGE : Math.max(1, Math.round(w * EDGE / h));
     const nh = w >= h ? Math.max(1, Math.round(h * EDGE / w)) : EDGE;
     im.resize({ w: nw, h: nh });
   }
-  const buf = await im.getBuffer('image/jpeg', { quality: 75 });
+  const buf = await im.getBuffer('image/jpeg', { quality: q });
   fs.writeFileSync(outFile, buf);
 }
 
 // PowerShell GDI+ 兜底（sharp 不支持的输入格式）。EncodedCommand 传脚本（路径引号/特殊
 // 字符零注入），异步子进程 + 15s 强杀（Bun.spawn，同 listShares 模式）；成功写 outFile 返回 true
-async function gdiFallback(srcFile, outFile, edge) {
+async function gdiFallback(srcFile, outFile, edge, quality) {
   const s = String(srcFile).replace(/'/g, "''");
   const o = String(outFile).replace(/'/g, "''");
+  const q = (quality && quality >= 10 && quality <= 100) ? Math.round(quality) : 75;
   const ps = [
     'Add-Type -AssemblyName System.Drawing',
     "$src = New-Object System.Drawing.Bitmap('" + s + "')",
@@ -4775,7 +4781,7 @@ async function gdiFallback(srcFile, outFile, edge) {
     '$g.Dispose(); $src.Dispose()',
     "$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }",
     '$ep = New-Object System.Drawing.Imaging.EncoderParameters(1)',
-    '$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]75)',
+    '$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]' + q + ')',
     "$dst.Save('" + o + "', $enc, $ep)",
     '$dst.Dispose()'
   ].join('\n');
@@ -5209,24 +5215,28 @@ async function officePreview(res, q, cfg) {
     }
   }
 
-  // —— AI / EPS 文件：预览 = DOS EPS TIFF → PDF 兼容 iframe → 内嵌 JPEG / EPSI 位图 → 提示 ——
+  // —— AI / EPS 文件：优先矢量 PDF 整页预览 → 高清位图转码（2400px q92）/ 合成大图 ——
   if (ext === '.ai' || ext === '.eps') {
+    // ① 现代 AI 文件 (CS+) 是 PDF 兼容格式：优先整页矢量 PDF 渲染，最清晰
+    if (buf.length >= 5 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2D) {
+      return sendJson(res, 200, { ok: true, type: 'pdf', ext });
+    }
     const tdir = path.join(cfg.cacheDir, 'thumbs');
     if (!fs.existsSync(tdir)) fs.mkdirSync(tdir, { recursive: true });
     const ckey = crypto.createHash('sha1').update(String(q.path) + '|' + buf.length).digest('hex').slice(0, 20);
-    const pvJpg = path.join(tdir, ckey + '.pv.jpg');
-    const note = ext === '.eps' ? 'EPS 预览图（完整内容请用 Illustrator 打开）' : 'AI 预览图（完整内容请用 Illustrator 打开）';
+    const pvJpg = path.join(tdir, ckey + '.pv.hd.jpg');
+    const note = ext === '.eps' ? 'EPS 高清预览（完整内容请用 Illustrator 打开）' : 'AI 高清预览（完整内容请用 Illustrator 打开）';
     const showPv = () => sendJson(res, 200, {
       ok: true, type: 'image',
       dataUrl: 'data:image/jpeg;base64,' + pv.toString('base64'),
       note, ext
     });
-    // 源文件字节 → 转 JPEG（edge=1024）缓存 .pv.jpg
+    // 源文件字节 → 高清 JPEG（最大 2400px、质量 92，不压成低清缩略图）缓存 .pv.hd.jpg
     const transcodePv = async (bytes, suffix) => {
       const srcTmp = path.join(tdir, ckey + suffix);
       try {
         fs.writeFileSync(srcTmp, bytes);
-        if (await gdiThumb(srcTmp, pvJpg, 1024) && fs.existsSync(pvJpg)) return fs.readFileSync(pvJpg);
+        if (await gdiThumb(srcTmp, pvJpg, 2400, 92) && fs.existsSync(pvJpg)) return fs.readFileSync(pvJpg);
       } catch {}
       try { fs.unlinkSync(srcTmp); } catch {}
       return null;
@@ -5236,29 +5246,43 @@ async function officePreview(res, q, cfg) {
       try { pv = fs.readFileSync(pvJpg); } catch (e) { pv = null; }
       if (pv) recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
     } else {
-      // ① DOS EPS 二进制头 TIFF 预览（Illustrator 8 及更早/导出 EPS 常见）
+      // ② DOS EPS 二进制头 TIFF 预览（Illustrator 8 及更早/导出 EPS 常见）
       const tif = extractEpsTiff(buf, zipSep > 0 ? null : file);
       if (tif && tif.length < 20 * 1048576) pv = await transcodePv(tif, '.pv.tif');
     }
     if (pv && pv.length) return showPv();
 
-    // ② %PDF- 头：PDF 兼容 AI/EPS，返回 pdf 标记让前端用 iframe 预览（整页渲染优于内嵌图，先判）
-    if (buf.length >= 5 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2D) {
-      return sendJson(res, 200, { ok: true, type: 'pdf', ext });
-    }
-
-    // ③ %BeginPhotoshop 8BIM 资源块 → 内嵌 JPEG 扫描 → EPSI ASCII 位图（0=白 最大值=黑）
+    // ③ %BeginPhotoshop 8BIM 资源块（优先全分辨率合成大图 → 1036 高清内嵌 JPEG → raw RGB）→ 内嵌 JPEG 扫描 → EPSI ASCII 位图
     {
       const psBlock = extractBeginPhotoshop(buf);
       if (psBlock) {
-        const th = extractPsdThumbnail(psBlock);
-        if (th && th.length >= 16 && th[0] === 0xFF && th[1] === 0xD8) pv = th;
+        const psComp = extractPsdComposite(psBlock);
+        if (psComp && psComp.width > 0 && psComp.height > 0 && psComp.width * psComp.height <= 36000000) {
+          if (psComp.width * psComp.height <= 12000000) {
+            return sendJson(res, 200, {
+              ok: true, type: 'raw-image',
+              width: psComp.width, height: psComp.height,
+              data: psComp.rgba.toString('base64'),
+              note, ext
+            });
+          }
+          try {
+            if (await gdiThumbRgba(psComp.rgba, psComp.width, psComp.height, pvJpg, 2400, 92) && fs.existsSync(pvJpg)) {
+              pv = fs.readFileSync(pvJpg);
+              recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
+            }
+          } catch {}
+        }
+        if (!pv) {
+          const th = extractPsdServerStyleJpeg(psBlock) || extractPsdThumbnail(psBlock);
+          if (th && th.length >= 16 && th[0] === 0xFF && th[1] === 0xD8) pv = await transcodePv(th, '.pv.ps.jpg');
+        }
         if (!pv) {
           const raw = extractPsdRawThumb(psBlock);
           if (raw) {
             const rr = rawThumbToRgba(raw);
             try {
-              if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, pvJpg, 1024) && fs.existsSync(pvJpg)) {
+              if (await gdiThumbRgba(rr.rgba, rr.w, rr.h, pvJpg, 2048, 92) && fs.existsSync(pvJpg)) {
                 pv = fs.readFileSync(pvJpg);
                 recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
               }
@@ -5274,7 +5298,7 @@ async function officePreview(res, q, cfg) {
         const epsi = extractEpsiPreview(buf);
         if (epsi) {
           try {
-            if (await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, pvJpg, 1024) && fs.existsSync(pvJpg)) {
+            if (await gdiThumbRgba(epsi.rgba, epsi.w, epsi.h, pvJpg, 2048, 92) && fs.existsSync(pvJpg)) {
               pv = fs.readFileSync(pvJpg);
               recordThumbCache(cfg, path.win32.basename(pvJpg), String(q.path), 0, buf.length);
             }
@@ -5284,15 +5308,15 @@ async function officePreview(res, q, cfg) {
     }
     if (pv && pv.length) return showPv();
 
-    // ④ %!PS-Adobe 头：Ghostscript 渲染（AGPL 独立进程）；无 gs 维持明确提示
+    // ④ %!PS-Adobe 头：Ghostscript 高清渲染（1600px → 2400px q92 JPEG）；无 gs 维持明确提示
     if (buf.length >= 2 && buf[0] === 0x25 && buf[1] === 0x21) {
       const gsSrc = path.join(tdir, ckey + '.pv.gs.src');
       const gsTmp = path.join(tdir, ckey + '.pv.gs.png');
       let ok = false;
       try {
         fs.writeFileSync(gsSrc, buf);
-        ok = await gsFallback(gsSrc, gsTmp, 1200);
-        if (ok) ok = await gdiThumb(gsTmp, pvJpg, 1024);
+        ok = await gsFallback(gsSrc, gsTmp, 1600);
+        if (ok) ok = await gdiThumb(gsTmp, pvJpg, 2400, 92);
       } catch {}
       try { fs.unlinkSync(gsSrc); } catch {}
       try { fs.unlinkSync(gsTmp); } catch {}
@@ -5303,69 +5327,112 @@ async function officePreview(res, q, cfg) {
       }
       return sendJson(res, 200, { ok: true, type: 'fallback', message: (ext === '.eps' ? 'PostScript 格式 EPS 文件，需用 Illustrator 打开' : 'PostScript 格式 AI 文件，需用 Illustrator 打开'), ext });
     }
-    // 未知格式：尝试按 PSD 处理（某些 AI 可能内嵌 PSD 数据）
   }
 
-  // —— PSD / PSB：内嵌 JPEG 缩略图 → raw RGB 缩略图 → 复合图像兜底 ——
+  // —— PSD / PSB 右侧预览：优先全分辨率合成大图 → 极端不可解时降级 1036 高清预览 → raw RGB / 内嵌兜底 ——
   if (ext === '.psd' || ext === '.psb') {
-    const thumb = extractPsdThumbnail(buf);
-    if (thumb && thumb.length >= 16 && thumb[0] === 0xFF && thumb[1] === 0xD8) {
-      return sendJson(res, 200, { ok: true, type: 'image', dataUrl: 'data:image/jpeg;base64,' + thumb.toString('base64'), ext });
+    const tdir2 = path.join(cfg.cacheDir, 'thumbs');
+    if (!fs.existsSync(tdir2)) fs.mkdirSync(tdir2, { recursive: true });
+    const ckey2 = crypto.createHash('sha1').update(String(q.path) + '|' + buf.length).digest('hex').slice(0, 20);
+    const out2 = path.join(tdir2, ckey2 + '.pv.hd.jpg');
+
+    // ① 最高优先：全分辨率合成大图（Raw / RLE / ZIP 压缩均支持）
+    const composite = (buf.length <= 300 * 1048576) ? extractPsdComposite(buf) : null;
+    if (composite && composite.width > 0 && composite.height > 0) {
+      const px = composite.width * composite.height;
+      if (px <= 12000000) {
+        // ≤1200 万像素：直接无损全分辨率 canvas 渲染
+        return sendJson(res, 200, {
+          ok: true, type: 'raw-image',
+          width: composite.width, height: composite.height,
+          data: composite.rgba.toString('base64'),
+          note: 'PSD 全分辨率合成大图预览（图层内容请用 Photoshop 打开）',
+          ext
+        });
+      }
+      // 1200 万 ~ 3600 万像素：转 2400px q92 高清合成大图，避免超大 RGBA JSON 卡顿
+      try {
+        if (!fs.existsSync(out2)) await gdiThumbRgba(composite.rgba, composite.width, composite.height, out2, 2400, 92);
+        if (fs.existsSync(out2)) {
+          recordThumbCache(cfg, path.win32.basename(out2), String(q.path), 0, buf.length, 2400, true);
+          return sendJson(res, 200, {
+            ok: true, type: 'image',
+            dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(out2).toString('base64'),
+            note: 'PSD 高清合成大图预览（图层内容请用 Photoshop 打开）',
+            ext
+          });
+        }
+      } catch {}
+      // 若 GDI/Jimp 转码不可用，仍直接返回原合成图
+      return sendJson(res, 200, {
+        ok: true, type: 'raw-image',
+        width: composite.width, height: composite.height,
+        data: composite.rgba.toString('base64'),
+        note: 'PSD 全分辨率合成大图预览（图层内容请用 Photoshop 打开）',
+        ext
+      });
     }
-    // raw RGB 缩略图资源（format=1，PSB 常见）→ 转 JPEG（thumbFile 同款第二级）
+
+    // ② 合成层无法解码时（如 32-bit / 超大文件）：优先提取 1036 高清内嵌预览（非 1033 小缩略图）
+    const hdThumb = extractPsdServerStyleJpeg(buf);
+    if (hdThumb && hdThumb.length >= 16 && hdThumb[0] === 0xFF && hdThumb[1] === 0xD8) {
+      return sendJson(res, 200, {
+        ok: true, type: 'image',
+        dataUrl: 'data:image/jpeg;base64,' + hdThumb.toString('base64'),
+        note: 'PSD 高清预览（图层内容请用 Photoshop 打开）',
+        ext
+      });
+    }
+    // ③ raw RGB 预览资源兜底（PSB 常见）→ 高清 2048px q92
     const raw = extractPsdRawThumb(buf);
     if (raw) {
       const rr = rawThumbToRgba(raw);
-      const tdir2 = path.join(cfg.cacheDir, 'thumbs');
-      if (!fs.existsSync(tdir2)) fs.mkdirSync(tdir2, { recursive: true });
-      const ckey2 = crypto.createHash('sha1').update(String(q.path) + '|' + buf.length).digest('hex').slice(0, 20);
-      const out2 = path.join(tdir2, ckey2 + '.pv.jpg');
       try {
-        if (!fs.existsSync(out2)) await gdiThumbRgba(rr.rgba, rr.w, rr.h, out2, 1024);
+        if (!fs.existsSync(out2)) await gdiThumbRgba(rr.rgba, rr.w, rr.h, out2, 2048, 92);
         if (fs.existsSync(out2)) {
-          recordThumbCache(cfg, path.win32.basename(out2), String(q.path), 0, buf.length);
-          return sendJson(res, 200, { ok: true, type: 'image', dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(out2).toString('base64'), ext });
+          recordThumbCache(cfg, path.win32.basename(out2), String(q.path), 0, buf.length, 2048, true);
+          return sendJson(res, 200, {
+            ok: true, type: 'image',
+            dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(out2).toString('base64'),
+            note: 'PSD 预览图（图层内容请用 Photoshop 打开）',
+            ext
+          });
         }
       } catch {}
     }
-    // 复合图像兜底（PSD/PSB 合成层；PSB 已适配 8 字节层区长度 + 4 字节 RLE 行长）
-    const composite = extractPsdComposite(buf);
-    if (composite) {
-      return sendJson(res, 200, { ok: true, type: 'raw-image', width: composite.width, height: composite.height, data: composite.rgba.toString('base64'), ext });
+    // ④ 最末级兜底：原 extractPsdThumbnail
+    const thumb = extractPsdThumbnail(buf);
+    if (thumb && thumb.length >= 16 && thumb[0] === 0xFF && thumb[1] === 0xD8) {
+      return sendJson(res, 200, {
+        ok: true, type: 'image',
+        dataUrl: 'data:image/jpeg;base64,' + thumb.toString('base64'),
+        note: 'PSD 缩略图预览（完整内容请用 Photoshop 打开）',
+        ext
+      });
     }
     throw new Error('cannot extract image from PSD (ver=' + buf.readUInt16BE(4) + ' depth=' + buf.readUInt16BE(22) + ' ch=' + buf.readUInt16BE(12) + ' w=' + buf.readUInt32BE(18) + ' h=' + buf.readUInt32BE(14) + ' len=' + buf.length + ')');
   }
 
-  // —— AI / EPS 文件：PDF 兼容检测 ——
-  if (ext === '.ai' || ext === '.eps') {
-    // 现代 AI 文件 (CS+) 是 PDF 兼容格式
-    if (buf.length > 5 && buf.slice(0, 5).toString('ascii') === '%PDF-') {
-      return sendJson(res, 200, { ok: true, type: 'pdf', ext });
-    }
-    // 旧版 PostScript → 尝试提取内嵌图像
-    throw new Error('legacy PostScript ' + ext.slice(1).toUpperCase() + ' file (not PDF-compatible), use system handler');
-  }
-
-  // —— 浏览器无法直显的位图（TIFF/HEIC/TGA 等）：GDI+ 转码 JPEG 预览 ——
+  // —— 浏览器无法直显的位图（TIFF/HEIC/TGA 等）：GDI+ 高清转码 JPEG 预览（2400px q92）——
   if (['.tif', '.tiff', '.heic', '.heif', '.tga'].includes(ext)) {
     const tdir3 = path.join(cfg.cacheDir, 'thumbs');
     if (!fs.existsSync(tdir3)) fs.mkdirSync(tdir3, { recursive: true });
     const ckey3 = crypto.createHash('sha1').update(String(q.path) + '|' + buf.length).digest('hex').slice(0, 20);
-    const pvJpg3 = path.join(tdir3, ckey3 + '.pv.jpg');
+    const pvJpg3 = path.join(tdir3, ckey3 + '.pv.hd.jpg');
     if (!fs.existsSync(pvJpg3)) {
       const srcTmp = path.join(tdir3, ckey3 + '.pv.src');
       try {
         fs.writeFileSync(srcTmp, buf);
-        await gdiThumb(srcTmp, pvJpg3, 1024);
+        await gdiThumb(srcTmp, pvJpg3, 2400, 92);
       } catch {}
       try { fs.unlinkSync(srcTmp); } catch {}
     }
     if (fs.existsSync(pvJpg3)) {
-      recordThumbCache(cfg, path.win32.basename(pvJpg3), String(q.path), 0, buf.length);
+      recordThumbCache(cfg, path.win32.basename(pvJpg3), String(q.path), 0, buf.length, 2400, true);
       return sendJson(res, 200, {
         ok: true, type: 'image',
         dataUrl: 'data:image/jpeg;base64,' + fs.readFileSync(pvJpg3).toString('base64'),
-        note: '图片转码预览（完整内容请用系统看图工具打开）', ext
+        note: '高清转码预览（完整内容请用系统看图工具打开）', ext
       });
     }
     return sendJson(res, 200, { ok: true, type: 'fallback', message: '无法解码该图片格式，请用系统看图工具打开', ext });

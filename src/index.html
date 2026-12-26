@@ -563,6 +563,14 @@ body {
     "加载中...": "Loading...",
     "预览安全组件缺失，请使用新版 index.html": "Preview security component missing; please use a newer index.html",
     "PSD 缩略图预览（完整内容请用 Photoshop 打开）": "PSD thumbnail preview (open in Photoshop for full content)",
+    "PSD 高清预览（图层内容请用 Photoshop 打开）": "PSD high-res preview (open in Photoshop for layers)",
+    "PSD 预览图（图层内容请用 Photoshop 打开）": "PSD preview (open in Photoshop for layers)",
+    "PSD 高清合成大图预览（图层内容请用 Photoshop 打开）": "PSD high-res composite preview (open in Photoshop for layers)",
+    "PSD 全分辨率合成大图预览（图层内容请用 Photoshop 打开）": "PSD full-resolution composite preview (open in Photoshop for layers)",
+    "PSD 合成大图预览（图层内容请用 Photoshop 打开）": "PSD composite preview (open in Photoshop for layers)",
+    "AI 高清预览（完整内容请用 Illustrator 打开）": "AI high-res preview (open in Illustrator for full content)",
+    "EPS 高清预览（完整内容请用 Illustrator 打开）": "EPS high-res preview (open in Illustrator for full content)",
+    "高清转码预览（完整内容请用系统看图工具打开）": "High-res transcoded preview (open in system viewer for full content)",
     "图片转码预览（完整内容请用系统看图工具打开）": "Transcoded image preview (open in system viewer for full content)",
     "无法解码该图片格式，请用系统看图工具打开": "Cannot decode this image format, open it with a system viewer",
     "PSD 复合图像预览（图层内容请用 Photoshop 打开）": "PSD composite preview (open in Photoshop for layer content)",
@@ -2474,7 +2482,7 @@ body {
           return;
         }
         if (r.type === 'image') {
-          // PSD 缩略图
+          // PSD / AI / EPS 高清图像预览
           var img = document.createElement('img');
           img.src = r.dataUrl;
           img.style.cssText = 'max-width:100%;height:auto;border-radius:6px;';
@@ -2482,10 +2490,10 @@ body {
           previewBodyEl.appendChild(img);
           var note = document.createElement('div');
           note.style.cssText = 'color:var(--text-2);font-size:11px;margin-top:6px;';
-          note.textContent = tr(r.note || 'PSD 缩略图预览（完整内容请用 Photoshop 打开）');
+          note.textContent = tr(r.note || 'PSD 高清预览（图层内容请用 Photoshop 打开）');
           previewBodyEl.appendChild(note);
         } else if (r.type === 'raw-image') {
-          // PSD 复合图像：canvas 渲染
+          // PSD 全分辨率合成大图：canvas 渲染
           var canvas = document.createElement('canvas');
           canvas.width = r.width;
           canvas.height = r.height;
@@ -2501,7 +2509,7 @@ body {
           previewBodyEl.appendChild(canvas);
           var note = document.createElement('div');
           note.style.cssText = 'color:var(--text-2);font-size:11px;margin-top:6px;';
-          note.textContent = tr('PSD 复合图像预览（图层内容请用 Photoshop 打开）');
+          note.textContent = tr(r.note || 'PSD 全分辨率合成大图预览（图层内容请用 Photoshop 打开）');
           previewBodyEl.appendChild(note);
         }
         addPreviewActions(item, opt.dlUrl);
