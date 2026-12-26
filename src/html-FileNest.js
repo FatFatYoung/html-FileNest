@@ -3787,35 +3787,28 @@ function extractPsdThumbnail(buf) {
   const resourcesLen = buf.readUInt32BE(offset);
   offset += 4;
   const resourcesEnd = Math.min(offset + resourcesLen, buf.length);
-  while (offset + 12 <= resourcesEnd) {
-    const sig = buf.toString('ascii', offset, offset + 4);
-    if (sig !== '8BIM' && sig !== 'MeSa' && sig !== 'PHUT' && sig !== 'AgHg' && sig !== 'DCSR') break;
-    const resourceId = buf.readUInt16BE(offset + 4);
-    offset += 6;
+  while (offset + 12 < resourcesEnd) {
+    // '8BIM' 签名
+    if (buf[offset] !== 0x38 || buf[offset + 1] !== 0x42 || buf[offset + 2] !== 0x49 || buf[offset + 3] !== 0x4D) break;
+    offset += 4;
+    const resourceId = buf.readUInt16BE(offset);
+    offset += 2;
     // Pascal string name（1 字节长度 + 名称，补偶数）
     const nameLen = buf[offset];
     offset += 1 + nameLen;
-    if (nameLen % 2 === 0) offset++;
+    if ((nameLen + 1) % 2 !== 0) offset++;
     // 数据大小
-    if (offset + 4 > resourcesEnd) break;
+    if (offset + 4 > buf.length) break;
     const dataSize = buf.readUInt32BE(offset);
     offset += 4;
     // Resource ID 0x0409 (1033) 或 0x040C (1036) = 缩略图
     if (resourceId === 0x0409 || resourceId === 0x040C) {
-      if (offset + 24 > resourcesEnd) break;
-      const format = buf.readUInt32BE(offset); // 1=JPEG, 0=raw RGB
-      if (format === 1 && dataSize >= 28) {
-        const compressedSize = buf.readUInt32BE(offset + 20);
-        const dataStart = offset + 28;
-        const jpegLen = Math.min(compressedSize, dataSize - 28);
-        if (jpegLen >= 4 && dataStart + jpegLen <= resourcesEnd && buf[dataStart] === 0xFF && buf[dataStart + 1] === 0xD8) {
-          return buf.subarray(dataStart, dataStart + jpegLen);
-        }
-      } else if (format === 0) {
-        const dataStart = offset + 24;
-        if (dataStart + 4 <= resourcesEnd && buf[dataStart] === 0xFF && buf[dataStart + 1] === 0xD8) {
-          return buf.subarray(dataStart, offset + dataSize);
-        }
+      if (offset + 24 > buf.length) break;
+      const format = buf.readUInt32BE(offset); // 0=JPEG, 1=raw RGB
+      if (format === 0) {
+        // 跳过 format(4)+width(4)+height(4)+widthBytes(4)+totalSize(4)+compressedSize(4)=24
+        const jpegEnd = Math.min(offset + dataSize, buf.length);
+        return buf.slice(offset + 24, jpegEnd);
       }
     }
     offset += dataSize;
