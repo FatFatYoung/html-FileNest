@@ -322,7 +322,13 @@ html-FileNest/
 
 ## Changelog
 
-**v2.8.0.0 (Latest)**
+**v2.8.0.1 (Latest)**
+
+  **Fixes**
+  - **No redundant preview reload on repeat clicks**: clicking a file that is already displayed in the open preview pane now keeps the existing preview intact without clearing the pane, re-fetching content, or re-triggering layout reflow. Closing the preview pane, switching folders, or deleting/moving/renaming the previewed file clears the cached state so subsequent clicks open cleanly.
+  - **Double-click opens directly without triggering preview**: double-clicking a file now opens it directly with its default system application (and double-clicking a folder navigates directly into it) without first opening or switching the preview pane. Single-click selection remains immediate, while single-click preview is deferred slightly so double-clicks cancel pending preview loads cleanly.
+
+**v2.8.0.0**
 
   **New features**
   - **Created time column, sorting, and SMB-safe indexing**: SQLite `files` index now stores each file's creation time (`ctime`, with automatic migration for existing databases), guards against SMB/sync-root timestamps that report scan-time as creation time, supports sorting by created time in both backend and UI, and exposes consistent creation times in file properties.

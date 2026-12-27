@@ -710,6 +710,8 @@ body {
     searchQ: '',
     searchRoot: null,
     previewItem: null,
+    previewKey: null,
+    previewLoaded: false,
     favorites: [],
     history: [],
     historyIdx: -1,
@@ -798,6 +800,54 @@ body {
     return i >= 0 ? e.slice(i + 1) : e;
   }
   var previewToken = 0;
+  var singleClickPreviewTimer = null;
+  var lastClickPath = '';
+  var lastClickTime = 0;
+  function cancelPendingPreview() {
+    if (singleClickPreviewTimer) {
+      clearTimeout(singleClickPreviewTimer);
+      singleClickPreviewTimer = null;
+    }
+  }
+  function isSamePreviewOpen(key) {
+    return !!(key && previewEl.classList.contains('open') && state.previewKey === key && state.previewLoaded);
+  }
+  function applySelectionDom() {
+    if (listEl.classList.contains('virtual')) {
+      if (listEl._vstate && typeof listEl._vstate.draw === 'function') listEl._vstate.draw();
+      return;
+    }
+    var nodes = listEl.querySelectorAll('.file-item[data-path]');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var p = el.getAttribute('data-path');
+      var selected = state.multi.some(function (x) { return x.path === p; });
+      el.classList.toggle('selected', selected);
+    }
+  }
+  function scheduleSingleClickPreview(item) {
+    cancelPendingPreview();
+    if (!item) return;
+    var key = item.path || '';
+    // 预览窗格已打开且正在展示同一文件：绝不重复加载或触发重排闪烁
+    if (isSamePreviewOpen(key)) return;
+    singleClickPreviewTimer = setTimeout(function () {
+      singleClickPreviewTimer = null;
+      previewFile(item, false);
+    }, 260);
+  }
+  function closePreview(restoreFocus) {
+    cancelPendingPreview();
+    previewToken++;
+    revokeObjectUrls();
+    state.previewItem = null;
+    state.previewKey = null;
+    state.previewLoaded = false;
+    previewEl.classList.remove('open');
+    if (restoreFocus) {
+      relayoutAndKeepFocus({ pulse: true, waitTransition: true });
+    }
+  }
   function getIcon(item) {
     if (item.type === 'dir') return '📁';
     if (item._thumb) return '<img class="thumb-ico" src="' + item._thumb + '" alt="">';
@@ -1712,7 +1762,10 @@ body {
     openConfirm(msg).then(function (ok) {
       if (!ok) return;
       runBatch(tr('移入回收站'), items, function (it) {
-        return apiPost('/api/rm', { path: it.path, recursive: it.type === 'dir' });
+        return apiPost('/api/rm', { path: it.path, recursive: it.type === 'dir' }).then(function (r) {
+          if (state.previewItem && state.previewItem.path === it.path) closePreview(false);
+          return r;
+        });
       });
     });
   }
@@ -1847,7 +1900,12 @@ body {
     openConfirm(tr('确定彻底删除 "{n}" 吗？\n（不可恢复）', { n: item.name })).then(function (ok) {
       if (!ok) return;
       apiPost('/api/recycle-purge', { id: item._recycle.id })
-        .then(function () { showToast(tr('已彻底删除')); clearSelection(); reload(); })
+        .then(function () {
+          if (state.previewItem && item && state.previewItem.path === item.path) closePreview(false);
+          showToast(tr('已彻底删除'));
+          clearSelection();
+          reload();
+        })
         .catch(function (e) { showToast(tr('删除失败: ') + e.message, 'error'); });
     });
   }
@@ -1917,7 +1975,7 @@ body {
       state.current = { path: '*search*', source: root.source || 'local' };
       state.items = r.results || [];
       clearSelection();
-      state.previewItem = null; previewEl.classList.remove('open');
+      closePreview(false);
       render();
       showToast(r.truncated ? tr('搜索完成（超过 500 条，只显示前 500 条）') : tr('搜索完成，共 {n} 条', { n: (r.results || []).length }));
     }).catch(function (e) { showToast(tr('搜索失败: ') + e.message, 'error'); });
@@ -1942,7 +2000,7 @@ body {
     state.current = { path: '*search*', source: root.source || 'local' };
     state.items = hits;
     clearSelection();
-    state.previewItem = null; previewEl.classList.remove('open');
+    closePreview(false);
     render();
     showToast(tr('搜索完成，共 {n} 条', { n: hits.length }));
     openConfirm(tr('当前目录已搜索完毕，是否继续搜索下级目录文件？')).then(function (ok) {
@@ -1974,15 +2032,35 @@ body {
     item._iconEl = div.querySelector('.icon');   // 缩略图就地更新锚点（2026-11-16）
     div._item = item;   // 视线调度反查锚点（2026-11-16）
     div.onclick = function (e) {
-      if (item._recycle) { selectItem(item); if (item.type !== 'dir') previewFile(item); return; }
+      if (item._recycle) {
+        cancelPendingPreview();
+        selectOnly(item);
+        applySelectionDom();
+        renderStatus();
+        if (item.type === 'dir') {
+          focusSelectedItem({ item: item, pulse: false });
+          return;
+        }
+        var nowR = Date.now();
+        var isSecondR = (item.path === lastClickPath && (nowR - lastClickTime) < 400);
+        lastClickPath = item.path;
+        lastClickTime = nowR;
+        if (isSecondR) return;
+        scheduleSingleClickPreview(item);
+        return;
+      }
       // Ctrl/Shift 多选；普通点选 = 单选
       if (e && (e.ctrlKey || e.metaKey)) {
+        cancelPendingPreview();
+        lastClickPath = ''; lastClickTime = 0;
         toggleSel(item);
         state.selected = state.multi.length ? state.multi[state.multi.length - 1] : null;
         renderList(); renderStatus();
         return;
       }
       if (e && e.shiftKey) {
+        cancelPendingPreview();
+        lastClickPath = ''; lastClickTime = 0;
         selectRange(item);
         selectItem(item);
         return;
@@ -1990,13 +2068,22 @@ body {
       var isArchiveNav = item.type === 'file' && !item._zip && ['zip','jar','rar','7z','tar','gz','tgz','bz2','xz'].indexOf(normExt(item.ext)) >= 0;
       var willPreview = !isArchiveNav && item.type !== 'dir';
       if (willPreview) {
-        // 单击文件触发预览：先更新选中态，由 previewFile 一次性重排并对焦，避免连续两次 renderList 闪烁
         selectOnly(item);
         if (state.selected !== item) state.selected = item;
+        applySelectionDom();
         renderStatus();
-        previewFile(item);
+        // 识别双击的第 2 次 click：立即取消待触发的预览，紧接的 dblclick 直接以系统应用打开
+        var now = Date.now();
+        var isSecondClickOfDbl = (item.path === lastClickPath && (now - lastClickTime) < 400);
+        lastClickPath = item.path;
+        lastClickTime = now;
+        cancelPendingPreview();
+        if (isSecondClickOfDbl) return;
+        // 普通单击文件：延迟 260ms 触发预览（若已是当前已展示的同一文件则绝不重复加载）
+        scheduleSingleClickPreview(item);
         return;
       }
+      cancelPendingPreview();
       selectOnly(item);
       renderList(); renderStatus();
       // 压缩包文件单击进入（像文件夹一样）
@@ -2008,11 +2095,16 @@ body {
       focusSelectedItem({ item: item, pulse: false });
     };
     div.ondblclick = function () {
+      cancelPendingPreview();
+      lastClickPath = '';
+      lastClickTime = 0;
       if (item._recycle) return;
+      // 双击直接以系统应用打开文件（目录直接进入），绝不先走单击弹出/切换预览
       openItem(item);
     };
     div.oncontextmenu = function (e) {
       e.preventDefault();
+      cancelPendingPreview();
       if (!isSel(item)) selectOnly(item);
       selectItem(item);
       showContextMenu(e.clientX, e.clientY, item);
@@ -2048,9 +2140,7 @@ body {
     // 目录切换：原预览文件已失效，预览窗格自动回收（关闭 + 释放 Blob URL），
     // 与关闭按钮同语义（2026-11-16 用户指示；reload 同目录不关，预览仍有效）
     if (!state.current || state.current.path !== target.path) {
-      state.previewItem = null;
-      previewEl.classList.remove('open');
-      revokeObjectUrls();
+      closePreview(false);
     }
     if (target.path === '*') return showDrives(gen);
     if (target.path === '*fav*') return showFavorites(gen);
@@ -2351,6 +2441,10 @@ body {
   // URL 与文本加载由调用方注入，新增预览类型只需改这一处 ——
   function renderPreviewContent(item, opt) {
     var ext = normExt(item.ext);
+    var curKey = item.path || '';
+    var markLoadFailed = function () {
+      if (state.previewKey === curKey) state.previewLoaded = false;
+    };
     var isImage = ['jpg','jpeg','jpe','jfif','png','gif','webp','svg','bmp','ico','avif','apng'].indexOf(ext) >= 0;
     var isVideo = ['mp4','webm','mkv','mov','avi','ogv'].indexOf(ext) >= 0;
     var isAudio = ['mp3','wav','flac','m4a','ogg','aac'].indexOf(ext) >= 0;
@@ -2381,6 +2475,7 @@ body {
           lp.children[2].textContent = d.kind === 'dir' ? tr('双击进入该文件夹') : tr('双击按目标类型打开');
         })
         .catch(function (e) {
+          markLoadFailed();
           lp.textContent = '🔗 ' + tr('快捷方式') + ' — ' + tr('无法打开: ') + e.message;
         });
       addPreviewActions(item, opt.dlUrl);
@@ -2398,6 +2493,7 @@ body {
           img.src = opt.url + '&retry=' + Date.now(); // 换连接重试一次，规避中断请求拖垮连接
           return;
         }
+        markLoadFailed();
         previewBodyEl.innerHTML = '';
         renderFallback(item, opt.dlUrl, tr('无法加载图片'));
       };
@@ -2445,6 +2541,7 @@ body {
         addPreviewActions(item, opt.dlUrl);
       }).catch(function (e) {
         if (oTok !== previewToken) return;
+        markLoadFailed();
         previewBodyEl.innerHTML = '';
         renderFallback(item, opt.dlUrl, e.message);
       });
@@ -2477,6 +2574,7 @@ body {
             previewBodyEl.appendChild(aiWrap);
             addPreviewActions(item, opt.dlUrl);
           }).catch(function (e) {
+            markLoadFailed();
             renderFallback(item, opt.dlUrl, e.message);
           });
           return;
@@ -2515,6 +2613,7 @@ body {
         addPreviewActions(item, opt.dlUrl);
       }).catch(function (e) {
         if (dTok !== previewToken) return;
+        markLoadFailed();
         previewBodyEl.innerHTML = '';
         renderFallback(item, opt.dlUrl, e.message);
       });
@@ -2539,6 +2638,7 @@ body {
         addPreviewActions(item, opt.dlUrl);
       }).catch(function (e) {
         if (tTok !== previewToken) return;
+        markLoadFailed();
         previewBodyEl.innerHTML = '';
         renderFallback(item, opt.dlUrl, (opt.loadTextPrefix || '') + e.message);
       });
@@ -2554,15 +2654,29 @@ body {
       }
     }
   }
-  function previewFile(item) {
+  function previewFile(item, forceReload) {
+    if (!item) return;
+    cancelPendingPreview();
+    var key = item.path || '';
+    // 同文件去重：预览窗格已打开且当前展示的就是同一文件（正在加载或已就绪），绝不重复清空重载或闪烁
+    if (!forceReload && isSamePreviewOpen(key)) {
+      state.previewItem = item;
+      updatePreviewFavBtn();
+      previewTitleEl.textContent = item.name;
+      return;
+    }
     revokeObjectUrls();   // 审查 #13：切换预览先回收上次创建的 Blob URL
     var wasOpen = previewEl.classList.contains('open');
     state.previewItem = item;
+    state.previewKey = key;
+    state.previewLoaded = true;
     updatePreviewFavBtn();
     previewTitleEl.textContent = item.name;
     previewBodyEl.innerHTML = '';
     previewEl.classList.add('open');
-    relayoutAndKeepFocus({ item: item, pulse: true, waitTransition: !wasOpen });   // 开合改变列表宽度：立即重排并把选中文件稳稳对焦在视野内，过渡结束后二次校准
+    if (!wasOpen) {
+      relayoutAndKeepFocus({ item: item, pulse: true, waitTransition: true });   // 开合改变列表宽度：立即重排并把选中文件稳稳对焦在视野内，过渡结束后二次校准
+    }
     // 防御：如果 _zip 标记丢失但 path 含 ::，自动提取
     if (!item._zip && item.path && item.path.indexOf('::') > 0) {
       var _sep = item.path.indexOf('::');
@@ -2938,7 +3052,10 @@ body {
     openModal(tr('重命名'), item.name).then(function (name) {
       if (!name || name === item.name) return;
       apiPost('/api/rename', { path: item.path, newName: name })
-        .then(reload)
+        .then(function () {
+          if (state.previewItem && state.previewItem.path === item.path) closePreview(false);
+          reload();
+        })
         .catch(function (e) { showToast(tr('重命名失败: ') + e.message, 'error'); });
     });
   }
@@ -2963,10 +3080,7 @@ body {
       apiPost('/api/mv', { from: item.path, to: to })
         .then(function () {
           if (state.selected && state.selected.path === item.path) state.selected = null; state.multi = []; state.anchor = null;
-          if (state.previewItem && state.previewItem.path === item.path) {
-            state.previewItem = null;
-            previewEl.classList.remove('open');
-          }
+          if (state.previewItem && state.previewItem.path === item.path) closePreview(false);
           showToast(tr('移动完成'));
           reload();
         })
@@ -3085,9 +3199,7 @@ body {
   };
   try { applyGroup(localStorage.getItem('fn-group') === '1'); } catch (e) { applyGroup(false); }
   $('preview-close').onclick = function () {
-    previewEl.classList.remove('open');
-    revokeObjectUrls();   // 审查 #13：关闭预览回收 Blob URL
-    relayoutAndKeepFocus({ pulse: true, waitTransition: true });  // 收起改变列表宽度：重排并保持原选中文件在视野内
+    closePreview(true);   // 关闭预览并清空预览缓存，下次单击同一文件可正常重新打开；保留列表重排与焦点提示
   };
   previewEl.addEventListener('transitionend', function (e) {
     if (e.target === previewEl && e.propertyName === 'width') {
@@ -3160,7 +3272,7 @@ body {
     if (item._recycle) {
       // 回收站项目：删除 = 彻底删除
       recyclePurge(item);
-      previewEl.classList.remove('open');
+      closePreview(false);
     } else {
       doDelete(item);
     }
@@ -3234,6 +3346,7 @@ body {
   var bandEl = null, bandStart = null;
   listEl.addEventListener('mousedown', function (e) {
     if (e.button !== 0) return;
+    cancelPendingPreview();
     if (e.target.closest && e.target.closest('.file-item')) return;
     bandStart = { x: e.clientX, y: e.clientY, moved: false };
     e.preventDefault();
@@ -3327,6 +3440,7 @@ body {
       return;
     }
     if (e.key === 'Escape') {
+      cancelPendingPreview();
       if (state.multi.length || state.selected) { clearSelection(); renderList(); renderStatus(); }
       return;
     }
